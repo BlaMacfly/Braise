@@ -362,6 +362,8 @@ impl Engine {
             .args(["-c", &ctx_size.to_string()])
             .args(["-ngl", &gpu_layers.to_string()])
             .args(["--port", &port.to_string()])
+            // Un seul slot : tout le contexte pour la conversation (sinon il est divisé entre slots parallèles)
+            .args(["-np", "1"])
             .current_dir(exe.parent().unwrap())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

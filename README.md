@@ -7,6 +7,8 @@ Assistant IA **100 % local**, écrit en Rust (egui). Il fait tourner le modèle 
 - **Onglet Chat** : discussion libre avec le modèle (sans accès à tes fichiers).
 - **Onglet Codage** : agent de code qui lit, cherche et modifie ton projet et lance des commandes PowerShell, avec ton accord à chaque modification.
 - **Mode vocal** (🎤) : tu parles, Braise répond à voix haute, comme le mode vocal de ChatGPT. Tout reste local.
+- **Conversations sauvegardées** : la liste à gauche (bouton 💬 pour l'afficher ou la masquer) garde toutes tes discussions, une liste par onglet. Clique pour en reprendre une. Clic droit pour la renommer ou la supprimer. Tout est enregistré automatiquement dans `%APPDATA%\Braise\conversations\`.
+- **Mémoire du modèle** : la jauge « Mémoire » en bas à droite montre la place occupée dans le contexte, d'après les chiffres réels du serveur, ainsi que la vitesse en tokens/s. Vers 70 %, Braise raccourcit les anciennes sorties d'outils, puis résume automatiquement le début de la conversation, pour que les longues sessions ne plantent pas.
 - **Recherche web** (🌐) : dans les deux onglets, le modèle peut chercher sur internet (DuckDuckGo, sans clé API) et lire des pages, puis il cite ses sources. Tu peux le couper avec la case « 🌐 Recherche web » sous la zone de saisie. Le modèle reste local, mais tes recherches et les pages consultées passent par internet. Par sécurité, il ne peut pas ouvrir d'adresses de ton réseau local (localhost, 192.168.x.x…).
 
 ## Démarrage
@@ -65,8 +67,9 @@ Réglages : modèle de reconnaissance (Small conseillé, Large v3 Turbo plus pr�
 - `src/llm.rs` : client OpenAI-compatible en streaming
 - `src/tools.rs` : outils (fichiers, commandes, web)
 - `src/web.rs` : recherche DuckDuckGo et lecture de pages (HTML → texte)
+- `src/store.rs` : sauvegarde des conversations
 - `src/icon.rs` + `build.rs` : icône dessinée par le code
-- `cargo test` : 9 tests (boucle agent avec faux serveur, outils, découpage vocal, nettoyage whisper, rééchantillonnage, analyse des résultats web, blocage des adresses locales, HTML → texte). `cargo test -- --ignored` lance en plus une vraie recherche web.
+- `cargo test` : 17 tests (boucle agent, compaction du contexte, sauvegarde des conversations, outils, voix, web…). `cargo test -- --ignored` lance en plus une vraie recherche web.
 
 ## Licence
 

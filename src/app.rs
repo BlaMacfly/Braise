@@ -5,7 +5,8 @@ use crate::engine::{self, Engine, State as EngineState};
 use crate::llm::{ChatMessage, Client};
 use crate::settings::Settings;
 use crate::voice::{self, Phase, VoiceEvent, VoiceRuntime};
-use crate::{icon, tools};
+use crate::{icon, llm, store, tools};
+use serde::{Deserialize, Serialize};
 use eframe::egui::{
     self, Color32, FontId, Key, Modifiers, RichText, ScrollArea, Stroke, TextEdit, TextFormat,
     text::LayoutJob,
@@ -31,6 +32,7 @@ Raccourcis : Entrée pour envoyer, Maj+Entrée pour une nouvelle ligne, Échap p
 Pendant une demande d'autorisation : Entrée pour autoriser, Échap pour refuser.\n\
 Un fichier BRAISE.md à la racine du dossier de travail est ajouté aux instructions du modèle.";
 
+#[derive(Serialize, Deserialize)]
 enum Entry {
     User(String),
     Assistant { text: String, reasoning: String },
@@ -45,11 +47,53 @@ enum Tab {
     Code,
 }
 
+impl Tab {
+    fn kind(self) -> &'static str {
+        match self {
+            Tab::Chat => "chat",
+            Tab::Code => "code",
+        }
+    }
+}
+
+/// Identité et statistiques de la conversation affichée.
+#[derive(Default, Clone)]
+struct ConvState {
+    id: Option<String>,
+    title: String,
+    created: u64,
+    ctx_used: Option<u64>,
+    tps: Option<f64>,
+}
+
+/// Format du fichier de sauvegarde d'une conversation.
+#[derive(Serialize, Deserialize)]
+struct SavedConv {
+    id: String,
+    title: String,
+    kind: String,
+    created: u64,
+    updated: u64,
+    #[serde(default)]
+    working_dir: String,
+    #[serde(default)]
+    ctx_used: Option<u64>,
+    history: Vec<ChatMessage>,
+    entries: Vec<Entry>,
+}
+
 /// Conversation de l'onglet inactif (l'onglet actif vit directement dans BraiseApp).
 struct Conv {
     history: Vec<ChatMessage>,
     entries: Vec<Entry>,
     input: String,
+    state: ConvState,
+}
+
+enum SideAction {
+    New,
+    Open(String),
+    Rename(String, String),
 }
 
 struct Pending {
@@ -85,6 +129,11 @@ pub struct BraiseApp {
     voice_turn: bool,
     voice_level: f32,
     last_heard: String,
+    cur: ConvState,
+    conv_list: Vec<store::Meta>,
+    show_sidebar: bool,
+    renaming: Option<(String, String)>,
+    confirm_delete: Option<String>,
 }
 
 impl BraiseApp {
@@ -145,6 +194,7 @@ impl BraiseApp {
                     "Onglet Chat : discussion libre avec le modèle, sans accès à tes fichiers.".into(),
                 )],
                 input: String::new(),
+                state: ConvState::default(),
             },
             voice: None,
             voice_on: false,
@@ -153,6 +203,11 @@ impl BraiseApp {
             voice_turn: false,
             voice_level: 0.0,
             last_heard: String::new(),
+            cur: ConvState::default(),
+            conv_list: store::list(),
+            show_sidebar: true,
+            renaming: None,
+            confirm_delete: None,
         };
         if app.settings.integrated {
             let model = PathBuf::from(&app.settings.model_path);
@@ -231,9 +286,117 @@ impl BraiseApp {
     }
 
     fn new_conversation(&mut self) {
+        if self.running() {
+            return;
+        }
+        self.save_current();
         self.history.clear();
         self.entries.clear();
+        self.cur = ConvState::default();
         self.entries.push(Entry::Info("Nouvelle conversation.".into()));
+        self.focus_input = true;
+    }
+
+    // ----------------------------------------------------------------- sauvegarde
+
+    /// Enregistre la conversation affichée (dès qu'elle contient un message).
+    fn save_current(&mut self) {
+        let Some(first) = self.history.iter().find_map(|m| match m {
+            ChatMessage::User(t) => Some(t.clone()),
+            _ => None,
+        }) else {
+            return;
+        };
+        let now = store::now();
+        if self.cur.id.is_none() {
+            self.cur.id = Some(store::new_id());
+            self.cur.created = now;
+        }
+        if self.cur.title.is_empty() {
+            let first = first.strip_prefix(agent::VOICE_HINT).unwrap_or(&first);
+            self.cur.title = store::title_from(first);
+        }
+        let id = self.cur.id.clone().unwrap();
+        let saved = SavedConv {
+            id: id.clone(),
+            title: self.cur.title.clone(),
+            kind: self.tab.kind().into(),
+            created: self.cur.created,
+            updated: now,
+            working_dir: if self.tab == Tab::Code { self.settings.working_dir.clone() } else { String::new() },
+            ctx_used: self.cur.ctx_used,
+            history: self.history.clone(),
+            entries: std::mem::take(&mut self.entries),
+        };
+        let res = store::save(&id, &saved);
+        self.entries = saved.entries;
+        if let Err(e) = res {
+            self.entries.push(Entry::Error(format!("Sauvegarde impossible : {e}")));
+        }
+        self.conv_list = store::list();
+    }
+
+    fn open_conversation(&mut self, id: &str) {
+        if self.running() || self.cur.id.as_deref() == Some(id) {
+            return;
+        }
+        let saved: SavedConv = match store::load(id) {
+            Ok(s) => s,
+            Err(e) => {
+                self.entries.push(Entry::Error(e));
+                return;
+            }
+        };
+        self.save_current();
+        let tab = if saved.kind == "code" { Tab::Code } else { Tab::Chat };
+        self.switch_tab(tab);
+        if tab == Tab::Code && !saved.working_dir.is_empty() && PathBuf::from(&saved.working_dir).is_dir() {
+            self.settings.working_dir = saved.working_dir.clone();
+            self.settings.save();
+        }
+        self.history = saved.history;
+        self.entries = saved.entries;
+        self.cur = ConvState {
+            id: Some(saved.id),
+            title: saved.title,
+            created: saved.created,
+            ctx_used: saved.ctx_used,
+            tps: None,
+        };
+        self.focus_input = true;
+    }
+
+    fn rename_conversation(&mut self, id: &str, title: &str) {
+        let title = title.trim();
+        if title.is_empty() {
+            return;
+        }
+        if self.cur.id.as_deref() == Some(id) {
+            self.cur.title = title.to_string();
+        }
+        if let Ok(mut saved) = store::load::<SavedConv>(id) {
+            saved.title = title.to_string();
+            let _ = store::save(id, &saved);
+        }
+        self.conv_list = store::list();
+    }
+
+    fn delete_conversation(&mut self, id: &str) {
+        if let Err(e) = store::delete(id) {
+            self.entries.push(Entry::Error(format!("Suppression impossible : {e}")));
+        }
+        if self.cur.id.as_deref() == Some(id) && !self.running() {
+            self.history.clear();
+            self.entries.clear();
+            self.cur = ConvState::default();
+            self.entries.push(Entry::Info("Conversation supprimée.".into()));
+        }
+        if self.other.state.id.as_deref() == Some(id) {
+            self.other.history.clear();
+            self.other.entries.clear();
+            self.other.state = ConvState::default();
+        }
+        self.conv_list = store::list();
     }
 
     // ----------------------------------------------------------------- voix
@@ -333,6 +496,7 @@ impl BraiseApp {
         std::mem::swap(&mut self.history, &mut self.other.history);
         std::mem::swap(&mut self.entries, &mut self.other.entries);
         std::mem::swap(&mut self.input, &mut self.other.input);
+        std::mem::swap(&mut self.cur, &mut self.other.state);
         self.tab = t;
         self.focus_input = true;
     }
@@ -384,12 +548,17 @@ impl BraiseApp {
         let web = self.settings.web_access;
         let sys = if coding { agent::system_prompt(&cwd, web) } else { agent::chat_system_prompt(web) };
         match self.history.first_mut() {
-            Some(ChatMessage::System(s)) => *s = sys,
+            Some(ChatMessage::System(s)) => {
+                // garder le résumé d'une éventuelle compaction
+                let summary = s.find(agent::SUMMARY_MARKER).map(|i| s[i..].to_string()).unwrap_or_default();
+                *s = format!("{sys}{summary}");
+            }
             _ => self.history.insert(0, ChatMessage::System(sys)),
         }
         let for_model = if voice { format!("{}{text}", agent::VOICE_HINT) } else { text.clone() };
         self.history.push(ChatMessage::User(for_model));
         self.entries.push(Entry::User(text));
+        self.save_current();
         self.stop.store(false, Ordering::Relaxed);
         let job = AgentJob {
             client: self.client(),
@@ -400,6 +569,7 @@ impl BraiseApp {
             auto_approve: self.auto_approve.clone(),
             tools: coding,
             web,
+            ctx_tokens: self.settings.ctx_size as u64,
         };
         self.rx = Some(agent::spawn(job, ctx.clone()));
     }
@@ -491,6 +661,16 @@ impl BraiseApp {
                         }
                         self.entries.push(Entry::Error(e));
                     }
+                    AgentEvent::Usage { context_tokens, tokens_per_sec } => {
+                        self.cur.ctx_used = Some(context_tokens);
+                        if tokens_per_sec.is_some() {
+                            self.cur.tps = tokens_per_sec;
+                        }
+                    }
+                    AgentEvent::Compacted(msg) => {
+                        self.cur.ctx_used = None;
+                        self.entries.push(Entry::Info(msg));
+                    }
                     AgentEvent::Finished { history } => {
                         self.history = history;
                         finished = true;
@@ -514,6 +694,7 @@ impl BraiseApp {
             if self.stop.load(Ordering::Relaxed) {
                 self.entries.push(Entry::Info("Arrêté.".into()));
             }
+            self.save_current();
         }
         // Garder la case à cocher synchronisée (« Toujours autoriser » la change)
         self.settings.auto_approve = self.auto_approve.load(Ordering::Relaxed);
@@ -523,6 +704,13 @@ impl BraiseApp {
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
+            if ui
+                .add(egui::Button::new(RichText::new("💬").size(16.0)).frame(false))
+                .on_hover_text("Afficher / masquer les conversations")
+                .clicked()
+            {
+                self.show_sidebar = !self.show_sidebar;
+            }
             ui.add(egui::Image::new((self.logo.id(), egui::vec2(24.0, 24.0))));
             ui.label(RichText::new("Braise").strong().size(19.0).color(ACCENT));
             ui.separator();
@@ -591,6 +779,174 @@ impl BraiseApp {
                 ui.label(RichText::new("●").color(dot)).on_hover_text(&tip);
             });
         });
+    }
+
+    /// Jauge « mémoire » : place occupée dans le contexte du modèle + vitesse.
+    fn context_gauge(&self, ui: &mut egui::Ui) {
+        let limit = self.settings.ctx_size.max(1) as u64;
+        let (used, exact) = match self.cur.ctx_used {
+            Some(u) => (u, true),
+            None => (llm::estimate_tokens(&self.history), false),
+        };
+        let f = (used as f32 / limit as f32).clamp(0.0, 1.0);
+        let color = if f < 0.6 { OK } else if f < 0.8 { RUN } else { ERR };
+        let k = |n: u64| if n >= 1000 { format!("{:.1}k", n as f64 / 1000.0) } else { n.to_string() };
+        if let Some(tps) = self.cur.tps {
+            ui.label(RichText::new(format!("{tps:.0} tok/s")).color(WEAK).small())
+                .on_hover_text("Vitesse de génération de la dernière réponse");
+            ui.label(RichText::new("·").color(WEAK).small());
+        }
+        let text = format!("{}{} / {}", if exact { "" } else { "≈" }, k(used), k(limit));
+        ui.label(RichText::new(text).color(WEAK).small());
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(70.0, 6.0), egui::Sense::hover());
+        let p = ui.painter();
+        p.rect_filled(rect, 3.0, Color32::from_rgb(45, 47, 56));
+        let mut fill = rect;
+        fill.set_width(rect.width() * f);
+        p.rect_filled(fill, 3.0, color);
+        resp.on_hover_text(format!(
+            "Mémoire du modèle utilisée par cette conversation : {:.0} %.\n\
+             Vers 70 %, Braise raccourcit les anciennes sorties d'outils, puis résume le début de la conversation.",
+            f * 100.0
+        ));
+        ui.label(RichText::new("Mémoire").color(WEAK).small());
+    }
+
+    fn sidebar(&mut self, ui: &mut egui::Ui) {
+        let running = self.running();
+        let mut action: Option<SideAction> = None;
+        ui.add_space(8.0);
+        let w = ui.available_width();
+        if ui
+            .add_enabled(
+                !running,
+                egui::Button::new(RichText::new("+  Nouvelle conversation").strong())
+                    .min_size(egui::vec2(w, 34.0))
+                    .fill(Color32::from_rgb(120, 58, 18)),
+            )
+            .clicked()
+        {
+            action = Some(SideAction::New);
+        }
+        ui.add_space(8.0);
+        let kind = self.tab.kind();
+        ui.label(
+            RichText::new(if self.tab == Tab::Code { "Conversations · Codage" } else { "Conversations · Chat" })
+                .color(WEAK)
+                .small(),
+        );
+        ui.add_space(2.0);
+        let items: Vec<store::Meta> = self.conv_list.iter().filter(|m| m.kind == kind).cloned().collect();
+        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            if items.is_empty() {
+                ui.label(RichText::new("Aucune conversation enregistrée.").color(WEAK).italics().small());
+            }
+            for m in items {
+                let selected = self.cur.id.as_deref() == Some(m.id.as_str());
+                // Renommage en cours
+                if let Some((rid, buf)) = &mut self.renaming {
+                    if *rid == m.id {
+                        let r = ui.add(TextEdit::singleline(buf).desired_width(f32::INFINITY));
+                        r.request_focus();
+                        let (enter, esc) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
+                        if enter || (r.lost_focus() && !esc) {
+                            action = Some(SideAction::Rename(m.id.clone(), buf.clone()));
+                        }
+                        if esc {
+                            self.renaming = None;
+                        }
+                        continue;
+                    }
+                }
+                let (rect, resp) =
+                    ui.allocate_exact_size(egui::vec2(ui.available_width(), 42.0), egui::Sense::click());
+                let bg = if selected {
+                    Color32::from_rgb(64, 40, 24)
+                } else if resp.hovered() {
+                    Color32::from_rgb(34, 36, 44)
+                } else {
+                    Color32::TRANSPARENT
+                };
+                let p = ui.painter_at(rect.shrink(1.0));
+                p.rect_filled(rect, 6.0, bg);
+                p.text(
+                    rect.left_top() + egui::vec2(10.0, 6.0),
+                    egui::Align2::LEFT_TOP,
+                    &m.title,
+                    FontId::proportional(14.0),
+                    if selected { Color32::WHITE } else { TEXT },
+                );
+                p.text(
+                    rect.left_top() + egui::vec2(10.0, 25.0),
+                    egui::Align2::LEFT_TOP,
+                    store::ago(m.updated),
+                    FontId::proportional(11.5),
+                    WEAK,
+                );
+                let resp = resp.on_hover_text(&m.title);
+                if resp.clicked() && !selected && !running {
+                    action = Some(SideAction::Open(m.id.clone()));
+                }
+                resp.context_menu(|ui| {
+                    if ui.button("Renommer").clicked() {
+                        self.renaming = Some((m.id.clone(), m.title.clone()));
+                        ui.close();
+                    }
+                    if ui.button(RichText::new("Supprimer").color(ERR)).clicked() {
+                        self.confirm_delete = Some(m.id.clone());
+                        ui.close();
+                    }
+                });
+            }
+        });
+
+        match action {
+            Some(SideAction::New) => self.new_conversation(),
+            Some(SideAction::Open(id)) => self.open_conversation(&id),
+            Some(SideAction::Rename(id, t)) => {
+                self.renaming = None;
+                self.rename_conversation(&id, &t);
+            }
+            None => {}
+        }
+    }
+
+    fn confirm_delete_window(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.confirm_delete.clone() else { return };
+        let title = self
+            .conv_list
+            .iter()
+            .find(|m| m.id == id)
+            .map(|m| m.title.clone())
+            .unwrap_or_default();
+        let mut decided = None;
+        egui::Window::new("Supprimer la conversation ?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label(format!("« {title} » sera supprimée définitivement."));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button(RichText::new("Supprimer").color(ERR)).clicked() {
+                        decided = Some(true);
+                    }
+                    if ui.button("Annuler").clicked() {
+                        decided = Some(false);
+                    }
+                });
+            });
+        match decided {
+            Some(true) => {
+                self.confirm_delete = None;
+                if self.cur.id.as_deref() == Some(id.as_str()) && self.running() {
+                    return; // pas pendant une réponse en cours
+                }
+                self.delete_conversation(&id);
+            }
+            Some(false) => self.confirm_delete = None,
+            None => {}
+        }
     }
 
     fn voice_bar(&mut self, ui: &mut egui::Ui) {
@@ -807,6 +1163,9 @@ impl BraiseApp {
             if auto {
                 ui.label(RichText::new("(attention : aucune confirmation)").color(RUN).small());
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.context_gauge(ui);
+            });
         });
         ui.add_space(4.0);
         if send && !running {
@@ -1216,6 +1575,11 @@ impl BraiseApp {
                 });
                 ui.end_row();
 
+                ui.label("Contexte du modèle (tokens)");
+                ui.add(egui::DragValue::new(&mut self.settings.ctx_size).range(2048..=1_048_576).speed(512))
+                    .on_hover_text("Doit correspondre à la longueur de contexte réglée dans LM Studio / Ollama.\nSert à la jauge « Mémoire » et à la compaction automatique.");
+                ui.end_row();
+
                 ui.label("Clé API (optionnelle)");
                 ui.add(
                     TextEdit::singleline(&mut self.settings.api_key)
@@ -1246,6 +1610,13 @@ impl eframe::App for BraiseApp {
         egui::Panel::top("top")
             .frame(egui::Frame::new().fill(BG_DEEP).inner_margin(egui::Margin::symmetric(12, 8)))
             .show(ui, |ui| self.top_bar(ui));
+        if self.show_sidebar {
+            egui::Panel::left("sidebar")
+                .resizable(true)
+                .default_size(240.0)
+                .frame(egui::Frame::new().fill(Color32::from_rgb(19, 20, 24)).inner_margin(egui::Margin::symmetric(8, 0)))
+                .show(ui, |ui| self.sidebar(ui));
+        }
         egui::Panel::bottom("bottom")
             .frame(egui::Frame::new().fill(BG_DEEP).inner_margin(egui::Margin::symmetric(12, 4)))
             .show(ui, |ui| self.bottom_bar(ui));
@@ -1256,6 +1627,7 @@ impl eframe::App for BraiseApp {
         if self.show_settings {
             self.settings_window(&ctx);
         }
+        self.confirm_delete_window(&ctx);
         if self.running() || self.conn_rx.is_some() || self.engine.is_busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
@@ -1490,4 +1862,42 @@ fn inline(text: &str) -> LayoutJob {
     }
     push(&mut job, &mut buf, is_bold, is_code);
     job
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_conversation_roundtrip() {
+        let saved = SavedConv {
+            id: "abc".into(),
+            title: "Ma conv".into(),
+            kind: "code".into(),
+            created: 1,
+            updated: 2,
+            working_dir: "C:\\proj".into(),
+            ctx_used: Some(1234),
+            history: vec![
+                ChatMessage::System("sys".into()),
+                ChatMessage::User("salut".into()),
+                ChatMessage::Assistant {
+                    content: String::new(),
+                    tool_calls: vec![llm::ToolCall { id: "c1".into(), name: "read_file".into(), arguments: "{\"path\":\"a\"}".into() }],
+                },
+                ChatMessage::Tool { call_id: "c1".into(), content: "contenu".into() },
+            ],
+            entries: vec![
+                Entry::User("salut".into()),
+                Entry::Tool { id: "c1".into(), name: "read_file".into(), args: serde_json::json!({"path": "a"}), output: Some("contenu".into()), is_error: false },
+            ],
+        };
+        let json = serde_json::to_string(&saved).unwrap();
+        let back: SavedConv = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.history.len(), 4);
+        assert!(matches!(&back.history[2], ChatMessage::Assistant { tool_calls, .. } if tool_calls[0].name == "read_file"));
+        assert!(matches!(&back.entries[1], Entry::Tool { output: Some(o), .. } if o == "contenu"));
+        let meta: store::Meta = serde_json::from_str(&json).unwrap();
+        assert_eq!((meta.id.as_str(), meta.title.as_str(), meta.kind.as_str(), meta.updated), ("abc", "Ma conv", "code", 2));
+    }
 }

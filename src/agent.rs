@@ -1,7 +1,7 @@
 //! Boucle agent : le modèle répond, demande des outils, on les exécute, on recommence.
 //! Tourne dans un thread séparé et envoie des événements à l'interface.
 
-use crate::llm::{ChatMessage, Client, StreamEvent};
+use crate::llm::{ChatMessage, Client, StreamEvent, estimate_tokens};
 use crate::tools;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -23,8 +23,20 @@ pub enum AgentEvent {
     ToolResult { id: String, output: String, is_error: bool },
     Permission { name: String, args: Value, reply: Sender<Decision> },
     Error(String),
+    /// Place occupée dans le contexte (tokens) et vitesse de génération
+    Usage { context_tokens: u64, tokens_per_sec: Option<f64> },
+    /// La conversation a été raccourcie pour tenir dans le contexte
+    Compacted(String),
     Finished { history: Vec<ChatMessage> },
 }
+
+/// Marqueur du résumé ajouté au prompt système lors d'une compaction.
+pub const SUMMARY_MARKER: &str = "\n\n# Résumé de la conversation précédente\n";
+
+/// Au-delà de cette part du contexte, on compacte avant d'appeler le modèle.
+const COMPACT_AT: f64 = 0.70;
+/// Objectif après raccourcissement des anciennes sorties d'outils.
+const SHRINK_OK: f64 = 0.55;
 
 pub struct AgentJob {
     pub client: Client,
@@ -37,6 +49,116 @@ pub struct AgentJob {
     pub tools: bool,
     /// Recherche web et lecture de pages autorisées
     pub web: bool,
+    /// Taille du contexte du modèle en tokens (0 = inconnue, pas de compaction)
+    pub ctx_tokens: u64,
+}
+
+/// Garde la conversation sous la limite du contexte :
+/// 1. raccourcit les anciennes sorties d'outils ; 2. si ça ne suffit pas, résume le début.
+fn maybe_compact(job: &mut AgentJob, last_real: Option<u64>, emit: &dyn Fn(AgentEvent)) -> bool {
+    if job.ctx_tokens == 0 {
+        return false;
+    }
+    let limit = job.ctx_tokens as f64;
+    let used = |h: &[ChatMessage]| estimate_tokens(h).max(last_real.unwrap_or(0)) as f64;
+    if used(&job.history) < limit * COMPACT_AT {
+        return false;
+    }
+    let before = estimate_tokens(&job.history);
+
+    // 1. Raccourcir les vieilles sorties d'outils (on protège les 4 derniers messages)
+    let protect = job.history.len().saturating_sub(4);
+    let mut shrunk = 0;
+    for m in job.history.iter_mut().take(protect) {
+        if let ChatMessage::Tool { content, .. } = m {
+            if content.len() > 700 {
+                let mut cut = 400;
+                while !content.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                content.truncate(cut);
+                content.push_str("\n…[ancienne sortie raccourcie pour libérer de la mémoire]");
+                shrunk += 1;
+            }
+        }
+    }
+    let after_shrink = estimate_tokens(&job.history);
+    if (after_shrink as f64) < limit * SHRINK_OK {
+        emit(AgentEvent::Compacted(format!(
+            "Mémoire : {shrunk} anciennes sorties d'outils raccourcies (≈ {before} → {after_shrink} tokens)."
+        )));
+        return true;
+    }
+
+    // 2. Résumer tout ce qui précède la demande en cours
+    let Some(cur) = job.history.iter().rposition(|m| matches!(m, ChatMessage::User(_))) else {
+        return shrunk > 0;
+    };
+    if cur <= 1 {
+        return shrunk > 0; // rien d'ancien à résumer (la demande en cours occupe déjà tout)
+    }
+    let (sys, old_summary) = match &job.history[0] {
+        ChatMessage::System(s) => match s.find(SUMMARY_MARKER) {
+            Some(i) => (s[..i].to_string(), s[i + SUMMARY_MARKER.len()..].to_string()),
+            None => (s.clone(), String::new()),
+        },
+        _ => (String::new(), String::new()),
+    };
+    let mut transcript = String::new();
+    if !old_summary.is_empty() {
+        transcript.push_str(&format!("[Résumé antérieur]\n{old_summary}\n\n"));
+    }
+    for m in &job.history[1..cur] {
+        let (who, text) = match m {
+            ChatMessage::User(t) => ("Utilisateur", t.clone()),
+            ChatMessage::Assistant { content, tool_calls } => {
+                let calls: Vec<String> = tool_calls.iter().map(|c| format!("{}({})", c.name, c.arguments)).collect();
+                let calls = if calls.is_empty() { String::new() } else { format!(" [outils : {}]", calls.join(", ")) };
+                ("Assistant", format!("{content}{calls}"))
+            }
+            ChatMessage::Tool { content, .. } => ("Résultat d'outil", content.chars().take(500).collect()),
+            ChatMessage::System(_) => continue,
+        };
+        transcript.push_str(&format!("{who} : {text}\n\n"));
+    }
+    // Le résumé doit lui-même tenir dans le contexte : on garde surtout la fin.
+    let budget = (limit * 0.45 * 3.0) as usize;
+    if transcript.len() > budget {
+        let head: String = transcript.chars().take(budget / 5).collect();
+        let tail_len = budget - head.len();
+        let mut start = transcript.len() - tail_len;
+        while !transcript.is_char_boundary(start) {
+            start += 1;
+        }
+        transcript = format!("{head}\n[…]\n{}", &transcript[start..]);
+    }
+    let req = [
+        ChatMessage::System(
+            "Tu résumes une conversation entre un utilisateur et un assistant pour qu'elle puisse continuer \
+             sans l'historique complet. Garde : les objectifs et demandes de l'utilisateur, les décisions prises, \
+             les faits importants, les fichiers créés ou modifiés (avec leurs chemins), les commandes utiles, \
+             ce qui reste à faire. Sois factuel et concis (liste à puces, 300 mots maximum). Réponds en français."
+                .into(),
+        ),
+        ChatMessage::User(transcript),
+    ];
+    match job.client.complete(&req, &job.stop) {
+        Ok(summary) if !summary.is_empty() => {
+            let mut new = vec![ChatMessage::System(format!("{sys}{SUMMARY_MARKER}{summary}"))];
+            new.extend(job.history.drain(cur..));
+            job.history = new;
+            emit(AgentEvent::Compacted(format!(
+                "Mémoire presque pleine : le début de la conversation a été résumé (≈ {before} → {} tokens).",
+                estimate_tokens(&job.history)
+            )));
+            true
+        }
+        Ok(_) => shrunk > 0,
+        Err(e) => {
+            emit(AgentEvent::Compacted(format!("Résumé de la conversation impossible : {e}")));
+            shrunk > 0
+        }
+    }
 }
 
 /// Date du jour (AAAA-MM-JJ, UTC), pour que le modèle sache « quand » on est.
@@ -127,20 +249,40 @@ pub fn spawn(job: AgentJob, ctx: eframe::egui::Context) -> Receiver<AgentEvent> 
 fn run(mut job: AgentJob, emit: &dyn Fn(AgentEvent)) {
     let defs = tools::definitions(job.tools, job.web);
     let stopped = |j: &AgentJob| j.stop.load(Ordering::Relaxed);
+    // Taille réelle de la dernière requête, donnée par le serveur
+    let mut last_real: Option<u64> = None;
 
     for step in 0..job.max_steps {
         if stopped(&job) {
             break;
         }
+        // (last_real est remplacé par la mesure de la prochaine réponse)
+        maybe_compact(&mut job, last_real, emit);
         emit(AgentEvent::AssistantStart);
         let res = job.client.chat_stream(&job.history, &defs, &job.stop, &mut |ev| match ev {
             StreamEvent::Text(t) => emit(AgentEvent::TextDelta(t.to_string())),
             StreamEvent::Reasoning(t) => emit(AgentEvent::ReasoningDelta(t.to_string())),
         });
         let (content, calls) = match res {
-            Ok(r) => r,
+            Ok(r) => {
+                let used = match r.usage {
+                    Some(u) if u.prompt_tokens > 0 => u.prompt_tokens + u.completion_tokens,
+                    _ => estimate_tokens(&job.history) + (r.content.len() / 3) as u64,
+                };
+                last_real = r.usage.filter(|u| u.prompt_tokens > 0).map(|_| used);
+                emit(AgentEvent::Usage {
+                    context_tokens: used,
+                    tokens_per_sec: r.usage.and_then(|u| u.tokens_per_sec),
+                });
+                (r.content, r.calls)
+            }
             Err(e) => {
-                emit(AgentEvent::Error(e));
+                let hint = if e.contains("context") || e.contains("exceed") {
+                    "\nLa conversation dépasse la mémoire du modèle : démarre une nouvelle conversation ou augmente le contexte dans les réglages."
+                } else {
+                    ""
+                };
+                emit(AgentEvent::Error(format!("{e}{hint}")));
                 break;
             }
         };
@@ -285,6 +427,7 @@ mod tests {
             auto_approve: Arc::new(AtomicBool::new(false)),
             tools: true,
             web: false,
+            ctx_tokens: 0,
         };
         let events = std::sync::Mutex::new(Vec::new());
         run(job, &|e| events.lock().unwrap().push(e));
@@ -322,5 +465,102 @@ mod tests {
         let out = tools::execute("search", &json!({"pattern":"tro.s"}), &dir, &stop).unwrap();
         assert!(out.contains("a.txt:3"), "{out}");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Faux serveur qui répond une seule fois avec un texte donné.
+    fn one_shot_server(text: &'static str) -> (String, std::thread::JoinHandle<String>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", l.local_addr().unwrap());
+        let h = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                if line.trim().is_empty() { break; }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; len];
+            r.read_exact(&mut body).unwrap();
+            let ev = json!({"choices":[{"delta":{"content": text}}]}).to_string();
+            let out = format!("data: {ev}\n\ndata: [DONE]\n\n");
+            write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", out.len(), out).unwrap();
+            String::from_utf8(body).unwrap()
+        });
+        (url, h)
+    }
+
+    fn job_with(url: &str, history: Vec<ChatMessage>, ctx: u64) -> AgentJob {
+        AgentJob {
+            client: Client::new(url, "test", "", 0.2),
+            history,
+            cwd: std::env::temp_dir(),
+            max_steps: 1,
+            stop: Arc::new(AtomicBool::new(false)),
+            auto_approve: Arc::new(AtomicBool::new(false)),
+            tools: false,
+            web: false,
+            ctx_tokens: ctx,
+        }
+    }
+
+    #[test]
+    fn compaction_summarizes_old_turns_and_keeps_current() {
+        let (url, server) = one_shot_server("- L'utilisateur construit une appli Rust nommée Braise.");
+        let big = "x".repeat(3000);
+        let history = vec![
+            ChatMessage::System("Système".into()),
+            ChatMessage::User(format!("Première demande {big}")),
+            ChatMessage::Assistant { content: format!("Réponse {big}"), tool_calls: vec![] },
+            ChatMessage::User(format!("Deuxième demande {big}")),
+            ChatMessage::Assistant { content: format!("Réponse {big}"), tool_calls: vec![] },
+            ChatMessage::User("Demande en cours".into()),
+        ];
+        let mut job = job_with(&url, history, 3000);
+        let notes = std::sync::Mutex::new(Vec::new());
+        assert!(maybe_compact(&mut job, None, &|e| if let AgentEvent::Compacted(m) = e { notes.lock().unwrap().push(m) }));
+        let sent = server.join().unwrap();
+        assert!(sent.contains("Première demande"), "le résumé doit porter sur l'ancien échange");
+        assert!(!sent.contains("Demande en cours"), "la demande en cours n'est pas résumée");
+        assert_eq!(job.history.len(), 2);
+        match &job.history[0] {
+            ChatMessage::System(s) => assert!(s.starts_with("Système") && s.contains(SUMMARY_MARKER) && s.contains("Braise")),
+            _ => panic!(),
+        }
+        assert!(matches!(&job.history[1], ChatMessage::User(u) if u == "Demande en cours"));
+        assert!(notes.lock().unwrap()[0].contains("résumé"));
+    }
+
+    #[test]
+    fn compaction_first_shrinks_old_tool_outputs() {
+        let out = "ligne de sortie\n".repeat(400); // ≈ 6 400 caractères
+        let history = vec![
+            ChatMessage::System("Système".into()),
+            ChatMessage::User("lis le fichier".into()),
+            ChatMessage::Assistant { content: String::new(), tool_calls: vec![crate::llm::ToolCall { id: "a".into(), name: "read_file".into(), arguments: "{}".into() }] },
+            ChatMessage::Tool { call_id: "a".into(), content: out },
+            ChatMessage::Assistant { content: "ok".into(), tool_calls: vec![] },
+            ChatMessage::User("et maintenant ?".into()),
+            ChatMessage::Assistant { content: "bien".into(), tool_calls: vec![] },
+            ChatMessage::User("merci".into()),
+            ChatMessage::Assistant { content: "de rien".into(), tool_calls: vec![] },
+        ];
+        // Pas de serveur : si l'étape 1 suffit, aucun appel au modèle n'est fait.
+        let mut job = job_with("http://127.0.0.1:9/v1", history, 3000);
+        assert!(maybe_compact(&mut job, None, &|_| {}));
+        assert_eq!(job.history.len(), 9);
+        match &job.history[3] {
+            ChatMessage::Tool { content, .. } => assert!(content.len() < 600 && content.contains("raccourcie")),
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn no_compaction_when_small() {
+        let mut job = job_with("http://127.0.0.1:9/v1", vec![ChatMessage::System("s".into()), ChatMessage::User("salut".into())], 32768);
+        assert!(!maybe_compact(&mut job, None, &|_| {}));
     }
 }

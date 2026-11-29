@@ -1,6 +1,7 @@
 //! Client pour un serveur local compatible OpenAI (llama.cpp `llama-server`, LM Studio, Ollama…).
 //! Streaming SSE + appels d'outils.
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -8,14 +9,45 @@ use std::time::Duration;
 
 static CALL_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ToolCall {
     pub id: String,
     pub name: String,
     pub arguments: String,
 }
 
-#[derive(Clone, Debug)]
+/// Chiffres renvoyés par le serveur à la fin d'une réponse.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Usage {
+    /// Tokens de la requête (= place occupée dans le contexte)
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    /// Vitesse de génération (tokens/s), si le serveur la donne (llama.cpp)
+    pub tokens_per_sec: Option<f64>,
+}
+
+pub struct ChatResult {
+    pub content: String,
+    pub calls: Vec<ToolCall>,
+    pub usage: Option<Usage>,
+}
+
+/// Estimation grossière du nombre de tokens (≈ 3 caractères par token en français / code).
+pub fn estimate_tokens(messages: &[ChatMessage]) -> u64 {
+    let chars: usize = messages
+        .iter()
+        .map(|m| match m {
+            ChatMessage::System(c) | ChatMessage::User(c) => c.len(),
+            ChatMessage::Assistant { content, tool_calls } => {
+                content.len() + tool_calls.iter().map(|t| t.name.len() + t.arguments.len() + 20).sum::<usize>()
+            }
+            ChatMessage::Tool { content, .. } => content.len(),
+        } + 8)
+        .sum();
+    (chars / 3) as u64
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ChatMessage {
     System(String),
     User(String),
@@ -131,10 +163,11 @@ impl Client {
         tools: &Value,
         stop: &AtomicBool,
         on: &mut dyn FnMut(StreamEvent),
-    ) -> Result<(String, Vec<ToolCall>), String> {
+    ) -> Result<ChatResult, String> {
         let mut body = json!({
             "messages": messages.iter().map(|m| m.to_json()).collect::<Vec<_>>(),
             "stream": true,
+            "stream_options": {"include_usage": true},
             "temperature": self.temperature,
         });
         if tools.as_array().is_some_and(|a| !a.is_empty()) {
@@ -163,6 +196,7 @@ impl Client {
         let reader = BufReader::new(resp);
         let mut content = String::new();
         let mut calls: Vec<ToolCall> = Vec::new();
+        let mut usage: Option<Usage> = None;
 
         for line in reader.lines() {
             if stop.load(Ordering::Relaxed) {
@@ -181,6 +215,22 @@ impl Client {
             };
             if let Some(err) = v.get("error") {
                 return Err(format!("Erreur du modèle : {err}"));
+            }
+            // Statistiques (dernier morceau : "usage" standard, "timings" propre à llama.cpp)
+            if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
+                let us = usage.get_or_insert_with(Usage::default);
+                us.prompt_tokens = u["prompt_tokens"].as_u64().unwrap_or(us.prompt_tokens);
+                us.completion_tokens = u["completion_tokens"].as_u64().unwrap_or(us.completion_tokens);
+            }
+            if let Some(t) = v.get("timings").filter(|t| t.is_object()) {
+                let us = usage.get_or_insert_with(Usage::default);
+                if let Some(tps) = t["predicted_per_second"].as_f64() {
+                    us.tokens_per_sec = Some(tps);
+                }
+                if us.prompt_tokens == 0 {
+                    let cached = t["cache_n"].as_u64().unwrap_or(0);
+                    us.prompt_tokens = t["prompt_n"].as_u64().unwrap_or(0) + cached;
+                }
             }
             let Some(delta) = v["choices"][0].get("delta") else {
                 continue;
@@ -236,6 +286,17 @@ impl Client {
                 c.id = format!("call_{}", CALL_COUNTER.fetch_add(1, Ordering::Relaxed));
             }
         }
-        Ok((content, calls))
+        Ok(ChatResult { content, calls, usage })
+    }
+
+    /// Réponse complète sans outils (utilisée pour résumer la conversation).
+    pub fn complete(&self, messages: &[ChatMessage], stop: &AtomicBool) -> Result<String, String> {
+        let r = self.chat_stream(messages, &json!([]), stop, &mut |_| {})?;
+        let text = r.content;
+        // Retirer un éventuel bloc de réflexion
+        Ok(match text.find("</think>") {
+            Some(i) if text.trim_start().starts_with("<think>") => text[i + 8..].trim().to_string(),
+            _ => text.trim().to_string(),
+        })
     }
 }

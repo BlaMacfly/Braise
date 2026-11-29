@@ -6,6 +6,7 @@ mod engine;
 mod icon;
 mod llm;
 mod settings;
+mod store;
 mod tools;
 mod voice;
 mod web;
