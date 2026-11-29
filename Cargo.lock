@@ -555,14 +555,17 @@ dependencies = [
 
 [[package]]
 name = "braise"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
+ "arboard",
+ "base64",
  "cpal",
  "dirs",
  "eframe",
  "globset",
  "html2text",
  "ignore",
+ "png",
  "regex",
  "reqwest",
  "rfd",

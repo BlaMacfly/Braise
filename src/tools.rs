@@ -16,16 +16,127 @@ fn tool(name: &str, desc: &str, params: Value) -> Value {
     json!({"type": "function", "function": {"name": name, "description": desc, "parameters": params}})
 }
 
-/// Outils proposés au modèle : fichiers/commandes (onglet Codage) et/ou web.
-pub fn definitions(files: bool, web: bool) -> Value {
+/// Outils proposés au modèle : fichiers/commandes (onglet Codage), web, recherche sémantique,
+/// et toujours la mémoire personnelle.
+pub fn definitions(files: bool, web: bool, rag: bool) -> Value {
     let mut all = Vec::new();
     if files {
         all.extend(file_definitions().as_array().cloned().unwrap_or_default());
     }
+    if files && rag {
+        all.push(tool(
+            "semantic_search",
+            "Search the project by MEANING (local embeddings), e.g. \"where are user sessions validated\" or \"code that plays audio\". Finds relevant code even without knowing exact names. Returns file paths, line ranges and snippets. Prefer it over `search` for conceptual questions; use `search` for exact names.",
+            json!({"type": "object", "properties": {
+                "query": {"type": "string", "description": "What you are looking for, in natural language"},
+                "max_results": {"type": "integer", "description": "Number of results (default 6, max 15)"}
+            }, "required": ["query"]}),
+        ));
+    }
     if web {
         all.extend(web_definitions().as_array().cloned().unwrap_or_default());
     }
+    all.push(tool(
+        "remember",
+        "Save a lasting fact about the user (preferences, name, setup, conventions) to your long-term memory, shared by all future conversations. Use it when the user asks you to remember something, or states a durable preference. One short sentence per fact.",
+        json!({"type": "object", "properties": {
+            "fact": {"type": "string", "description": "The fact to remember, one short sentence"}
+        }, "required": ["fact"]}),
+    ));
     Value::Array(all)
+}
+
+// ------------------------------------------------------------------ mémoire personnelle
+
+pub fn memory_path() -> PathBuf {
+    dirs::data_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Braise")
+        .join("memoire.md")
+}
+
+/// Contenu de la mémoire personnelle (vide si aucune).
+pub fn memory() -> String {
+    fs::read_to_string(memory_path()).unwrap_or_default()
+}
+
+fn remember(args: &Value) -> Result<String, String> {
+    let fact = req(args, "fact")?.trim().replace(['\n', '\r'], " ");
+    if fact.is_empty() {
+        return Err("Fait vide".into());
+    }
+    let p = memory_path();
+    if let Some(d) = p.parent() {
+        fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+    let mut text = memory();
+    if text.lines().any(|l| l.trim_start_matches("- ").trim() == fact) {
+        return Ok("Déjà en mémoire.".into());
+    }
+    if text.is_empty() {
+        text.push_str("# Ce que Braise sait de toi\n\n");
+    } else if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&format!("- {fact}\n"));
+    fs::write(&p, text).map_err(|e| format!("Écriture de la mémoire impossible : {e}"))?;
+    Ok(format!("Retenu : {fact}"))
+}
+
+// ------------------------------------------------------------------ annulation
+
+struct Backup {
+    turn: u64,
+    path: PathBuf,
+    /// None = le fichier n'existait pas avant
+    original: Option<Vec<u8>>,
+}
+
+static BACKUPS: std::sync::Mutex<Vec<Backup>> = std::sync::Mutex::new(Vec::new());
+
+/// Sauvegarde un fichier avant sa première modification dans ce tour.
+fn backup(turn: u64, path: &Path) {
+    let mut b = BACKUPS.lock().unwrap();
+    if b.iter().any(|x| x.turn == turn && x.path == path) {
+        return;
+    }
+    b.push(Backup { turn, path: path.to_path_buf(), original: fs::read(path).ok() });
+}
+
+/// Fichiers modifiés pendant un tour (et encore annulables).
+pub fn changed_files(turn: u64) -> Vec<String> {
+    BACKUPS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|b| b.turn == turn)
+        .map(|b| b.path.display().to_string())
+        .collect()
+}
+
+/// Remet les fichiers dans l'état d'avant ce tour.
+pub fn undo_turn(turn: u64) -> Result<Vec<String>, String> {
+    let mut b = BACKUPS.lock().unwrap();
+    let (mine, rest): (Vec<Backup>, Vec<Backup>) = b.drain(..).partition(|x| x.turn == turn);
+    *b = rest;
+    if mine.is_empty() {
+        return Err("Plus rien à annuler pour cette réponse.".into());
+    }
+    let mut restored = Vec::new();
+    let mut errors = Vec::new();
+    for bk in mine.into_iter().rev() {
+        let res = match &bk.original {
+            Some(bytes) => fs::write(&bk.path, bytes),
+            None => fs::remove_file(&bk.path).or_else(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }
+            }),
+        };
+        match res {
+            Ok(()) => restored.push(bk.path.display().to_string()),
+            Err(e) => errors.push(format!("{} : {e}", bk.path.display())),
+        }
+    }
+    if errors.is_empty() { Ok(restored) } else { Err(errors.join("\n")) }
 }
 
 fn web_definitions() -> Value {
@@ -106,6 +217,8 @@ pub fn summary(name: &str, args: &Value) -> String {
         "search" => format!("Chercher  «{}»", s(args, "pattern")),
         "web_search" => format!("Recherche web  «{}»", s(args, "query")),
         "fetch_url" => format!("Lire la page  {}", truncate_chars(s(args, "url"), 100)),
+        "remember" => format!("Mémoriser  «{}»", truncate_chars(s(args, "fact"), 100)),
+        "semantic_search" => format!("Recherche par le sens  «{}»", s(args, "query")),
         "run_command" => {
             let c = s(args, "command").lines().next().unwrap_or("");
             format!("Exécuter  {}", truncate_chars(c, 120))
@@ -154,11 +267,23 @@ fn req<'a>(args: &'a Value, k: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("Paramètre manquant : {k}"))
 }
 
-pub fn execute(name: &str, args: &Value, cwd: &Path, stop: &AtomicBool) -> Result<String, String> {
+pub fn execute(name: &str, args: &Value, cwd: &Path, stop: &AtomicBool, turn: u64) -> Result<String, String> {
     let out = match name {
         "read_file" => read_file(args, cwd),
-        "write_file" => write_file(args, cwd),
-        "edit_file" => edit_file(args, cwd),
+        "write_file" => {
+            backup(turn, &resolve(cwd, s(args, "path")));
+            write_file(args, cwd)
+        }
+        "edit_file" => {
+            backup(turn, &resolve(cwd, s(args, "path")));
+            edit_file(args, cwd)
+        }
+        "remember" => remember(args),
+        "semantic_search" => crate::rag::search(
+            cwd,
+            req(args, "query")?,
+            args["max_results"].as_u64().unwrap_or(6).clamp(1, 15) as usize,
+        ),
         "list_dir" => list_dir(args, cwd),
         "find_files" => find_files(args, cwd, stop),
         "search" => search(args, cwd, stop),
@@ -440,4 +565,40 @@ fn run_command(args: &Value, cwd: &Path, stop: &AtomicBool) -> Result<String, St
         out.push_str("(aucune sortie)\n");
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn undo_restores_edited_and_deletes_created_files() {
+        let dir = std::env::temp_dir().join(format!("braise_undo_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.txt"), "original").unwrap();
+        let stop = AtomicBool::new(false);
+        let turn = 424_242;
+        execute("edit_file", &json!({"path": "a.txt", "old_string": "original", "new_string": "modifié"}), &dir, &stop, turn).unwrap();
+        execute("write_file", &json!({"path": "nouveau.txt", "content": "x"}), &dir, &stop, turn).unwrap();
+        execute("edit_file", &json!({"path": "a.txt", "old_string": "modifié", "new_string": "encore"}), &dir, &stop, turn).unwrap();
+        assert_eq!(changed_files(turn).len(), 2, "un seul instantané par fichier et par tour");
+        let restored = undo_turn(turn).unwrap();
+        assert_eq!(restored.len(), 2);
+        assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "original");
+        assert!(!dir.join("nouveau.txt").exists());
+        assert!(undo_turn(turn).is_err(), "rien à annuler deux fois");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn definitions_depend_on_flags() {
+        let names = |v: Value| -> Vec<String> {
+            v.as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap().to_string()).collect()
+        };
+        let chat = names(definitions(false, true, true));
+        assert!(chat.contains(&"web_search".into()) && chat.contains(&"remember".into()));
+        assert!(!chat.contains(&"semantic_search".into()) && !chat.contains(&"write_file".into()));
+        let code = names(definitions(true, false, true));
+        assert!(code.contains(&"semantic_search".into()) && !code.contains(&"web_search".into()));
+    }
 }

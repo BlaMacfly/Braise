@@ -5,7 +5,8 @@ use crate::engine::{self, Engine, State as EngineState};
 use crate::llm::{ChatMessage, Client};
 use crate::settings::Settings;
 use crate::voice::{self, Phase, VoiceEvent, VoiceRuntime};
-use crate::{icon, llm, store, tools};
+use crate::update::{self, Release};
+use crate::{icon, llm, rag, store, tools};
 use serde::{Deserialize, Serialize};
 use eframe::egui::{
     self, Color32, FontId, Key, Modifiers, RichText, ScrollArea, Stroke, TextEdit, TextFormat,
@@ -39,6 +40,72 @@ enum Entry {
     Tool { id: String, name: String, args: Value, output: Option<String>, is_error: bool },
     Error(String),
     Info(String),
+    /// Fichiers modifiés pendant une réponse, avec bouton « Annuler »
+    Changes { turn: u64, files: Vec<String>, undone: bool },
+}
+
+enum AttKind {
+    Text(String),
+    /// URL data:image/...;base64,...
+    Image(String),
+}
+
+/// Pièce jointe en attente d'envoi.
+struct Attachment {
+    name: String,
+    kind: AttKind,
+}
+
+const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "bmp"];
+
+fn attachment_from_path(path: &std::path::Path) -> Result<Attachment, String> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let size = std::fs::metadata(path).map(|m| m.len()).map_err(|e| format!("{name} : {e}"))?;
+    if IMAGE_EXTS.contains(&ext.as_str()) {
+        if size > 20_000_000 {
+            return Err(format!("{name} : image trop grande (20 Mo max)"));
+        }
+        let bytes = std::fs::read(path).map_err(|e| format!("{name} : {e}"))?;
+        let mime = match ext.as_str() {
+            "jpg" | "jpeg" => "image/jpeg",
+            "webp" => "image/webp",
+            "gif" => "image/gif",
+            "bmp" => "image/bmp",
+            _ => "image/png",
+        };
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+        return Ok(Attachment { name, kind: AttKind::Image(format!("data:{mime};base64,{b64}")) });
+    }
+    if size > 300_000 {
+        return Err(format!("{name} : fichier trop gros pour être joint (300 Ko max). Utilise l'onglet Codage pour le lire."));
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("{name} : {e}"))?;
+    if bytes.contains(&0) {
+        return Err(format!("{name} : fichier binaire non pris en charge (texte ou image seulement)"));
+    }
+    Ok(Attachment { name, kind: AttKind::Text(String::from_utf8_lossy(&bytes).into_owned()) })
+}
+
+/// Image du presse-papiers (capture d'écran) → pièce jointe PNG.
+fn attachment_from_clipboard() -> Option<Attachment> {
+    let mut cb = arboard::Clipboard::new().ok()?;
+    let img = cb.get_image().ok()?;
+    let mut png_bytes = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut png_bytes, img.width as u32, img.height as u32);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut w = enc.write_header().ok()?;
+        w.write_image_data(&img.bytes).ok()?;
+    }
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(png_bytes);
+    Some(Attachment {
+        name: format!("capture-{}x{}.png", img.width, img.height),
+        kind: AttKind::Image(format!("data:image/png;base64,{b64}")),
+    })
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -134,6 +201,16 @@ pub struct BraiseApp {
     show_sidebar: bool,
     renaming: Option<(String, String)>,
     confirm_delete: Option<String>,
+    attachments: Vec<Attachment>,
+    turn: u64,
+    queued_voice: Option<String>,
+    update_rx: Option<Receiver<Result<Option<Release>, String>>>,
+    update_avail: Option<Release>,
+    update_manual: bool,
+    /// Progression d'une mise à jour : (fait, total, résultat)
+    update_job: Option<Arc<std::sync::Mutex<(u64, u64, Option<Result<PathBuf, String>>)>>>,
+    install_msg: Option<Result<String, String>>,
+    desktop_link: bool,
 }
 
 impl BraiseApp {
@@ -208,7 +285,21 @@ impl BraiseApp {
             show_sidebar: true,
             renaming: None,
             confirm_delete: None,
+            attachments: Vec::new(),
+            turn: 0,
+            queued_voice: None,
+            update_rx: None,
+            update_avail: None,
+            update_manual: false,
+            update_job: None,
+            install_msg: None,
+            desktop_link: true,
         };
+        update::cleanup_old();
+        rag::configure(&app.settings.rag_model, app.settings.rag_gpu);
+        if app.settings.update_check {
+            app.check_updates(false);
+        }
         if app.settings.integrated {
             let model = PathBuf::from(&app.settings.model_path);
             if engine::server_exe().is_some() && model.is_file() {
@@ -238,10 +329,98 @@ impl BraiseApp {
         app
     }
 
+    fn rag_busy_or_update(&self) -> bool {
+        rag::status().busy || self.update_job.is_some() || self.update_rx.is_some()
+    }
+
+    fn check_updates(&mut self, manual: bool) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(update::check());
+        });
+        self.update_rx = Some(rx);
+        self.update_manual = manual;
+        if manual {
+            self.install_msg = Some(Ok("Vérification…".into()));
+        }
+    }
+
+    fn start_update(&mut self, ctx: &egui::Context) {
+        let Some(rel) = self.update_avail.clone() else { return };
+        let job = Arc::new(std::sync::Mutex::new((0u64, 0u64, None)));
+        self.update_job = Some(job.clone());
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let cancel = AtomicBool::new(false);
+            let res = update::install(&rel, &cancel, &mut |d, t| {
+                let mut j = job.lock().unwrap();
+                j.0 = d;
+                j.1 = t;
+                ctx.request_repaint();
+            });
+            job.lock().unwrap().2 = Some(res);
+            ctx.request_repaint();
+        });
+    }
+
+    /// Ajoute des fichiers (glissés, choisis ou collés) aux pièces jointes.
+    fn add_attachments(&mut self, paths: Vec<PathBuf>) {
+        for p in paths {
+            match attachment_from_path(&p) {
+                Ok(a) => self.attachments.push(a),
+                Err(e) => self.entries.push(Entry::Error(e)),
+            }
+        }
+        self.focus_input = true;
+    }
+
+    fn undo(&mut self, turn: u64) {
+        match tools::undo_turn(turn) {
+            Ok(files) => {
+                for e in self.entries.iter_mut() {
+                    if let Entry::Changes { turn: t, undone, .. } = e {
+                        if *t == turn {
+                            *undone = true;
+                        }
+                    }
+                }
+                self.entries.push(Entry::Info(format!(
+                    "Modifications annulées : {} fichier(s) remis dans leur état d'avant.",
+                    files.len()
+                )));
+                self.history.push(ChatMessage::User(format!(
+                    "[Note : l'utilisateur a annulé les modifications de fichiers de ta réponse précédente \
+                     ({}). Ces fichiers sont revenus à leur état d'avant.]",
+                    files.join(", ")
+                )));
+                self.history.push(ChatMessage::Assistant {
+                    content: "D'accord, je prends note que ces modifications ont été annulées.".into(),
+                    tool_calls: vec![],
+                });
+            }
+            Err(e) => self.entries.push(Entry::Error(e)),
+        }
+        self.save_current();
+    }
+
+    /// Fichier de vision à charger avec le modèle (si la vision est activée).
+    fn mmproj(&self) -> Option<PathBuf> {
+        if !self.settings.vision {
+            return None;
+        }
+        let p = PathBuf::from(&self.settings.mmproj_path);
+        if p.is_file() {
+            return Some(p);
+        }
+        engine::find_mmproj(&PathBuf::from(&self.settings.model_path))
+    }
+
     fn start_engine(&mut self, ctx: &egui::Context) {
         self.engine.clear_error();
+        let mmproj = self.mmproj();
         self.engine.start(
             &PathBuf::from(&self.settings.model_path),
+            mmproj.as_deref(),
             self.settings.ctx_size,
             self.settings.gpu_layers,
             ctx,
@@ -301,10 +480,7 @@ impl BraiseApp {
 
     /// Enregistre la conversation affichée (dès qu'elle contient un message).
     fn save_current(&mut self) {
-        let Some(first) = self.history.iter().find_map(|m| match m {
-            ChatMessage::User(t) => Some(t.clone()),
-            _ => None,
-        }) else {
+        let Some(first) = self.history.iter().find_map(|m| m.user_text().map(String::from)) else {
             return;
         };
         let now = store::now();
@@ -413,7 +589,15 @@ impl BraiseApp {
             return;
         }
         if self.voice.is_none() {
-            match VoiceRuntime::start(&s.stt_model, &s.tts_voice, &s.voice_lang, s.tts_speed, ctx) {
+            match VoiceRuntime::start(
+                &s.stt_model,
+                &s.tts_voice,
+                &s.voice_lang,
+                s.tts_speed,
+                s.voice_ptt,
+                s.voice_barge_in,
+                ctx,
+            ) {
                 Ok(rt) => self.voice = Some(rt),
                 Err(e) => {
                     self.entries.push(Entry::Error(format!("Mode vocal : {e}")));
@@ -457,6 +641,22 @@ impl BraiseApp {
         };
         for ev in events {
             match ev {
+                VoiceEvent::BargeIn => {
+                    // L'utilisateur parle par-dessus Braise : on coupe tout de suite
+                    if let Some(rt) = &self.voice {
+                        rt.stop_speaking();
+                    }
+                    self.speech = voice::SpeechBuffer::default();
+                    self.voice_turn = false;
+                    if self.running() && self.pending.is_none() {
+                        self.stop_agent();
+                    }
+                }
+                VoiceEvent::Heard(text) if self.voice_on && self.running() && self.pending.is_none() => {
+                    // réponse coupée par la parole : on enverra dès que l'agent est arrêté
+                    self.stop_agent();
+                    self.queued_voice = Some(text);
+                }
                 VoiceEvent::Heard(text) => {
                     if !self.voice_on || self.running() || self.pending.is_some() {
                         if let Some(rt) = &self.voice {
@@ -477,6 +677,18 @@ impl BraiseApp {
                     }
                 }
                 VoiceEvent::Error(e) => self.entries.push(Entry::Error(format!("Voix : {e}"))),
+            }
+        }
+        // Phrase dite pendant une réponse : l'envoyer une fois l'agent arrêté
+        if !self.running() {
+            if let Some(text) = self.queued_voice.take() {
+                if self.voice_on {
+                    self.last_heard = text.clone();
+                    self.input = text;
+                    self.speech = voice::SpeechBuffer::default();
+                    self.send(ctx, true);
+                    self.voice_turn = self.running();
+                }
             }
         }
         // Fin de la réponse parlée → on réécoute
@@ -512,9 +724,19 @@ impl BraiseApp {
     }
 
     fn send(&mut self, ctx: &egui::Context, voice: bool) {
-        let text = self.input.trim().to_string();
-        if text.is_empty() || self.running() {
+        let mut text = self.input.trim().to_string();
+        if (text.is_empty() && self.attachments.is_empty()) || self.running() {
             return;
+        }
+        let has_images = self.attachments.iter().any(|a| matches!(a.kind, AttKind::Image(_)));
+        if has_images && self.settings.integrated && self.mmproj().is_none() {
+            self.entries.push(Entry::Error(
+                "Pour envoyer des images, active la vision : Moteur & réglages → 2. Modèle → Vision.".into(),
+            ));
+            return;
+        }
+        if text.is_empty() {
+            text = "Regarde les pièces jointes.".into();
         }
         self.input.clear();
         match text.as_str() {
@@ -555,11 +777,32 @@ impl BraiseApp {
             }
             _ => self.history.insert(0, ChatMessage::System(sys)),
         }
-        let for_model = if voice { format!("{}{text}", agent::VOICE_HINT) } else { text.clone() };
-        self.history.push(ChatMessage::User(for_model));
-        self.entries.push(Entry::User(text));
+        let mut for_model = if voice { format!("{}{text}", agent::VOICE_HINT) } else { text.clone() };
+        // Pièces jointes : textes intégrés au message, images envoyées au modèle (vision)
+        let mut images = Vec::new();
+        let mut shown = text.clone();
+        for a in std::mem::take(&mut self.attachments) {
+            match a.kind {
+                AttKind::Text(content) => {
+                    for_model.push_str(&format!("\n\n<fichier nom=\"{}\">\n{content}\n</fichier>", a.name));
+                    shown.push_str(&format!("\n📎 {}", a.name));
+                }
+                AttKind::Image(url) => {
+                    images.push(url);
+                    shown.push_str(&format!("\n🖼 {}", a.name));
+                }
+            }
+        }
+        self.history.push(if images.is_empty() {
+            ChatMessage::User(for_model)
+        } else {
+            ChatMessage::UserMedia { text: for_model, images }
+        });
+        self.entries.push(Entry::User(shown));
         self.save_current();
         self.stop.store(false, Ordering::Relaxed);
+        self.turn = store::now() * 1000 + (self.turn % 1000) + 1; // identifiant unique du tour
+        let rag = coding && self.settings.rag_enabled && rag::installed(&self.settings.rag_model);
         let job = AgentJob {
             client: self.client(),
             history: self.history.clone(),
@@ -570,6 +813,8 @@ impl BraiseApp {
             tools: coding,
             web,
             ctx_tokens: self.settings.ctx_size as u64,
+            turn: self.turn,
+            rag,
         };
         self.rx = Some(agent::spawn(job, ctx.clone()));
     }
@@ -583,11 +828,40 @@ impl BraiseApp {
 
     fn poll(&mut self, ctx: &egui::Context) {
         if let Some(p) = self.engine.take_downloaded() {
-            self.settings.model_path = p.display().to_string();
+            let is_vision = p
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().to_lowercase().starts_with("mmproj"));
+            if is_vision {
+                self.settings.mmproj_path = p.display().to_string();
+                self.settings.vision = true;
+                self.entries.push(Entry::Info("Vision installée. Redémarrage du moteur…".into()));
+            } else {
+                self.settings.model_path = p.display().to_string();
+                self.local_models = engine::local_models();
+                self.entries.push(Entry::Info("Modèle téléchargé. Démarrage du moteur…".into()));
+            }
             self.settings.save();
-            self.local_models = engine::local_models();
-            self.entries.push(Entry::Info("Modèle téléchargé. Démarrage du moteur…".into()));
+            self.engine.stop();
             self.start_engine(ctx);
+        }
+        // Résultat de la vérification des mises à jour
+        if let Some(rx) = &self.update_rx {
+            if let Ok(res) = rx.try_recv() {
+                match res {
+                    Ok(Some(rel)) => self.update_avail = Some(rel),
+                    Ok(None) => {
+                        if self.update_manual {
+                            self.install_msg = Some(Ok(format!("Braise est à jour (v{}).", update::VERSION)));
+                        }
+                    }
+                    Err(e) => {
+                        if self.update_manual {
+                            self.install_msg = Some(Err(e));
+                        }
+                    }
+                }
+                self.update_rx = None;
+            }
         }
         if let Some(rx) = &self.conn_rx {
             if let Ok(res) = rx.try_recv() {
@@ -694,6 +968,10 @@ impl BraiseApp {
             if self.stop.load(Ordering::Relaxed) {
                 self.entries.push(Entry::Info("Arrêté.".into()));
             }
+            let files = tools::changed_files(self.turn);
+            if !files.is_empty() {
+                self.entries.push(Entry::Changes { turn: self.turn, files, undone: false });
+            }
             self.save_current();
         }
         // Garder la case à cocher synchronisée (« Toujours autoriser » la change)
@@ -733,7 +1011,13 @@ impl BraiseApp {
             if self.tab == Tab::Code {
                 let dir = self.settings.working_dir.clone();
                 ui.label(RichText::new("Dossier").color(WEAK));
-                ui.label(RichText::new(&dir).monospace()).on_hover_text(&dir);
+                let n = dir.chars().count();
+                let short = if n > 26 {
+                    format!("…{}", dir.chars().skip(n - 25).collect::<String>())
+                } else {
+                    dir.clone()
+                };
+                ui.label(RichText::new(short).monospace()).on_hover_text(&dir);
                 if ui
                     .add_enabled(!running, egui::Button::new("Changer…").small())
                     .clicked()
@@ -751,9 +1035,12 @@ impl BraiseApp {
                 if ui.button("Moteur & réglages").clicked() {
                     self.show_settings = !self.show_settings;
                 }
-                if ui
-                    .add_enabled(!self.running(), egui::Button::new("Nouvelle conversation"))
-                    .clicked()
+                // « Nouvelle conversation » est dans la barre latérale ; ici seulement si elle est masquée
+                if !self.show_sidebar
+                    && ui
+                        .add_enabled(!self.running(), egui::Button::new("+ Nouvelle"))
+                        .on_hover_text("Nouvelle conversation")
+                        .clicked()
                 {
                     self.new_conversation();
                 }
@@ -970,9 +1257,15 @@ impl BraiseApp {
 
         let mut stop = false;
         let mut interrupt = false;
+        let ptt = rt.is_ptt();
+        let label = if ptt && phase == Phase::Listening { "Maintiens Espace pour parler" } else { label };
+        let mut orb_down = false;
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(110.0, 110.0), egui::Sense::hover());
+            let (rect, orb) = ui.allocate_exact_size(egui::vec2(110.0, 110.0), egui::Sense::click_and_drag());
+            orb_down = orb.is_pointer_button_down_on();
+            let orb = if ptt { orb.on_hover_text("Maintiens le clic (ou Espace) pendant que tu parles") } else { orb };
+            let _ = orb;
             let c = rect.center();
             let r = 26.0 + lvl * 24.0;
             let p = ui.painter();
@@ -990,7 +1283,12 @@ impl BraiseApp {
                     ui.label(RichText::new(format!("« {} »", self.last_heard)).color(WEAK).italics());
                 } else {
                     ui.label(
-                        RichText::new("Parle normalement, je réponds quand tu fais une pause.").color(WEAK),
+                        RichText::new(if ptt {
+                            "Maintiens Espace (ou le cercle) pendant que tu parles, relâche pour envoyer."
+                        } else {
+                            "Parle normalement, je réponds quand tu fais une pause."
+                        })
+                        .color(WEAK),
                     );
                 }
                 ui.add_space(6.0);
@@ -1016,6 +1314,12 @@ impl BraiseApp {
         });
         if ui.input(|i| i.key_pressed(Key::Escape)) {
             stop = true;
+        }
+        if ptt {
+            let space = ui.input(|i| i.key_down(Key::Space));
+            if let Some(rt) = &self.voice {
+                rt.ptt_press(space || orb_down);
+            }
         }
         if interrupt {
             self.interrupt_voice();
@@ -1092,6 +1396,44 @@ impl BraiseApp {
             self.stop_agent();
         }
 
+        // Coller une capture d'écran (Ctrl+V) : l'image du presse-papiers devient une pièce jointe
+        let pasted = has_focus
+            && ui.input(|i| {
+                i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))
+                    || (i.modifiers.command && i.key_pressed(Key::V))
+            });
+        if pasted {
+            if let Some(a) = attachment_from_clipboard() {
+                self.attachments.push(a);
+            }
+        }
+
+        // Pièces jointes en attente
+        if !self.attachments.is_empty() {
+            let mut remove = None;
+            ui.horizontal_wrapped(|ui| {
+                for (i, a) in self.attachments.iter().enumerate() {
+                    let icon = if matches!(a.kind, AttKind::Image(_)) { "🖼" } else { "📎" };
+                    egui::Frame::new()
+                        .fill(USER_BG)
+                        .corner_radius(10.0)
+                        .inner_margin(egui::Margin::symmetric(8, 3))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("{icon} {}", a.name)).small());
+                                if ui.small_button("×").on_hover_text("Retirer").clicked() {
+                                    remove = Some(i);
+                                }
+                            });
+                        });
+                }
+            });
+            if let Some(i) = remove {
+                self.attachments.remove(i);
+            }
+            ui.add_space(2.0);
+        }
+
         let mut send = enter;
         ui.horizontal(|ui| {
             let w = ui.available_width() - 100.0;
@@ -1139,9 +1481,26 @@ impl BraiseApp {
             let ctx = ui.ctx().clone();
             self.start_voice(&ctx);
         }
+        let mut picked: Option<Vec<PathBuf>> = None;
+        let mut paste_btn = false;
         ui.horizontal(|ui| {
             if ui
-                .checkbox(&mut self.settings.web_access, "🌐 Recherche web")
+                .add_enabled(!running, egui::Button::new("📎 Joindre").small())
+                .on_hover_text("Joindre des fichiers texte ou des images.\nTu peux aussi les glisser dans la fenêtre, ou coller une capture avec Ctrl+V.")
+                .clicked()
+            {
+                picked = rfd::FileDialog::new().pick_files();
+            }
+            if ui
+                .add_enabled(!running, egui::Button::new("🖼 Coller").small())
+                .on_hover_text("Joindre l'image du presse-papiers (capture d'écran)")
+                .clicked()
+            {
+                paste_btn = true;
+            }
+            ui.separator();
+            if ui
+                .checkbox(&mut self.settings.web_access, "🌐 Web")
                 .on_hover_text(
                     "Le modèle peut chercher sur internet (DuckDuckGo) et lire des pages.\n\
                      Le modèle reste local, mais tes recherches sortent sur le web.",
@@ -1153,7 +1512,11 @@ impl BraiseApp {
             ui.separator();
             let mut auto = self.auto_approve.load(Ordering::Relaxed);
             if ui
-                .checkbox(&mut auto, "Accepter automatiquement les modifications et commandes")
+                .checkbox(&mut auto, "Tout accepter")
+                .on_hover_text(
+                    "Accepter automatiquement les modifications de fichiers et les commandes,\n\
+                     sans demander à chaque fois. (Tu peux toujours annuler les modifications de fichiers.)",
+                )
                 .changed()
             {
                 self.auto_approve.store(auto, Ordering::Relaxed);
@@ -1161,12 +1524,21 @@ impl BraiseApp {
                 self.settings.save();
             }
             if auto {
-                ui.label(RichText::new("(attention : aucune confirmation)").color(RUN).small());
+                ui.label(RichText::new("⚠ sans confirmation").color(RUN).small());
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 self.context_gauge(ui);
             });
         });
+        if let Some(files) = picked {
+            self.add_attachments(files);
+        }
+        if paste_btn {
+            match attachment_from_clipboard() {
+                Some(a) => self.attachments.push(a),
+                None => self.entries.push(Entry::Info("Le presse-papiers ne contient pas d'image.".into())),
+            }
+        }
         ui.add_space(4.0);
         if send && !running {
             let ctx = ui.ctx().clone();
@@ -1185,9 +1557,15 @@ impl BraiseApp {
                 ui.vertical(|ui| {
                     ui.set_max_width(max_w);
                     let n = self.entries.len();
+                    let mut undo = None;
                     for (i, e) in self.entries.iter().enumerate() {
-                        render_entry(ui, e, running && i + 1 == n);
+                        if let Some(t) = render_entry(ui, e, running && i + 1 == n, running) {
+                            undo = Some(t);
+                        }
                         ui.add_space(6.0);
+                    }
+                    if let Some(t) = undo {
+                        self.undo(t);
                     }
                     if running && self.pending.is_none() {
                         let streaming = matches!(self.entries.last(), Some(Entry::Assistant { text, .. }) if !text.is_empty());
@@ -1227,6 +1605,12 @@ impl BraiseApp {
                     ui.separator();
                     self.voice_section(ui, ctx);
                     ui.separator();
+                    self.rag_section(ui, ctx);
+                    ui.separator();
+                    self.memory_section(ui);
+                    ui.separator();
+                    self.install_section(ui);
+                    ui.separator();
                     egui::Grid::new("general_grid").num_columns(2).spacing([12.0, 10.0]).show(ui, |ui| {
                         ui.label("Température");
                         ui.add(egui::Slider::new(&mut self.settings.temperature, 0.0..=1.5));
@@ -1252,6 +1636,12 @@ impl BraiseApp {
                 self.history.clear();
             }
             let s = &self.settings;
+            if let Some(rt) = &self.voice {
+                rt.set_modes(s.voice_ptt, s.voice_barge_in);
+            }
+            if s.rag_model != before.rag_model || s.rag_gpu != before.rag_gpu {
+                rag::configure(&s.rag_model, s.rag_gpu);
+            }
             if s.stt_model != before.stt_model
                 || s.tts_voice != before.tts_voice
                 || s.voice_lang != before.voice_lang
@@ -1268,6 +1658,139 @@ impl BraiseApp {
             self.settings.save();
         }
         self.show_settings = open;
+    }
+
+    fn rag_section(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.label(RichText::new("Recherche par le sens dans le projet (onglet Codage)").strong().color(ACCENT));
+        ui.checkbox(
+            &mut self.settings.rag_enabled,
+            "Activer : Braise retrouve le code pertinent même sans connaître les noms exacts",
+        );
+        let st = rag::status();
+        egui::Grid::new("rag_grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+            ui.label("Modèle");
+            let cur = rag::model(&self.settings.rag_model).label;
+            egui::ComboBox::from_id_salt("rag_model").width(380.0).selected_text(cur).show_ui(ui, |ui| {
+                for m in rag::MODELS {
+                    ui.selectable_value(&mut self.settings.rag_model, m.key.to_string(), m.label);
+                }
+            });
+            ui.end_row();
+            ui.label("");
+            ui.checkbox(&mut self.settings.rag_gpu, "Utiliser la carte graphique (plus rapide, prend de la VRAM)");
+            ui.end_row();
+        });
+        ui.horizontal(|ui| {
+            if !rag::installed(&self.settings.rag_model) {
+                ui.label(RichText::new("Modèle non installé").color(RUN));
+                if ui.add_enabled(!st.busy, egui::Button::new("Télécharger")).clicked() {
+                    rag::install_model(&self.settings.rag_model, ctx);
+                }
+            } else {
+                ui.label(RichText::new("✔ installé").color(OK));
+                let dir = self.cwd();
+                if ui
+                    .add_enabled(!st.busy && dir.is_dir(), egui::Button::new("Indexer le projet"))
+                    .on_hover_text(format!(
+                        "Analyse {} (seuls les fichiers modifiés sont recalculés ensuite).\n\
+                         Sinon, l'index est mis à jour automatiquement à la première recherche.",
+                        dir.display()
+                    ))
+                    .clicked()
+                {
+                    rag::index_in_background(dir, self.settings.rag_model.clone(), self.settings.rag_gpu, ctx);
+                }
+            }
+        });
+        if st.busy {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new(&st.what).color(RUN));
+                if ui.small_button("Annuler").clicked() {
+                    rag::cancel();
+                }
+            });
+            if st.total > 0 {
+                let f = st.done as f32 / st.total as f32;
+                let text = if st.total > 100_000 {
+                    format!("{} / {}", engine::fmt_size(st.done as u64), engine::fmt_size(st.total as u64))
+                } else {
+                    format!("{} / {} morceaux", st.done, st.total)
+                };
+                ui.add(egui::ProgressBar::new(f).text(text));
+            }
+        } else if let Some(e) = &st.error {
+            ui.add(egui::Label::new(RichText::new(format!("✖ {e}")).color(ERR)).wrap());
+        } else if !st.summary.is_empty() {
+            ui.label(RichText::new(&st.summary).color(WEAK).small());
+        }
+    }
+
+    fn memory_section(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Mémoire personnelle").strong().color(ACCENT));
+        let mem = tools::memory();
+        let n = mem.lines().filter(|l| l.trim_start().starts_with("- ")).count();
+        ui.label(
+            RichText::new(if n == 0 {
+                "Vide. Dis par exemple « retiens que je code surtout en Rust » et Braise s'en souviendra dans toutes les conversations.".to_string()
+            } else {
+                format!("Braise se souvient de {n} chose(s) à ton sujet, dans toutes les conversations.")
+            })
+            .color(WEAK),
+        );
+        ui.horizontal(|ui| {
+            if ui.button("Ouvrir / modifier").on_hover_text(tools::memory_path().display().to_string()).clicked() {
+                let p = tools::memory_path();
+                if !p.is_file() {
+                    if let Some(d) = p.parent() {
+                        let _ = std::fs::create_dir_all(d);
+                    }
+                    let _ = std::fs::write(&p, "# Ce que Braise sait de toi\n\n");
+                }
+                let _ = std::process::Command::new("notepad.exe").arg(&p).spawn();
+            }
+        });
+    }
+
+    fn install_section(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Installation et mises à jour").strong().color(ACCENT));
+        let installed = update::has_start_menu_link();
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.desktop_link, "Raccourci sur le Bureau");
+            let label = if installed { "Réinstaller / réparer les raccourcis" } else { "Installer Braise sur ce PC" };
+            if ui
+                .button(label)
+                .on_hover_text(format!(
+                    "Copie Braise dans {} et l'ajoute au menu Démarrer.",
+                    update::install_dir().display()
+                ))
+                .clicked()
+            {
+                self.install_msg = Some(match update::install_on_pc(self.desktop_link) {
+                    Ok(p) => Ok(format!("Installé : {}. Braise est dans le menu Démarrer.", p.display())),
+                    Err(e) => Err(e),
+                });
+            }
+        });
+        if installed {
+            ui.label(RichText::new("✔ Braise est dans le menu Démarrer.").color(OK).small());
+        }
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.settings.update_check, "Vérifier les mises à jour au démarrage");
+            if ui.add_enabled(self.update_rx.is_none(), egui::Button::new("Vérifier maintenant").small()).clicked() {
+                self.check_updates(true);
+            }
+            ui.label(RichText::new(format!("Version {}", update::VERSION)).color(WEAK).small());
+        });
+        match &self.install_msg {
+            Some(Ok(m)) => {
+                ui.label(RichText::new(m).color(OK).small());
+            }
+            Some(Err(e)) => {
+                ui.add(egui::Label::new(RichText::new(e).color(ERR).small()).wrap());
+            }
+            None => {}
+        }
     }
 
     fn voice_section(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -1305,6 +1828,16 @@ impl BraiseApp {
             ui.end_row();
             ui.label("Vitesse de la voix");
             ui.add(egui::Slider::new(&mut self.settings.tts_speed, 0.7..=1.5));
+            ui.end_row();
+            ui.label("Écoute");
+            ui.vertical(|ui| {
+                ui.radio_value(&mut self.settings.voice_ptt, false, "Automatique (je détecte quand tu parles)");
+                ui.radio_value(&mut self.settings.voice_ptt, true, "Appuyer pour parler (maintenir Espace)");
+            });
+            ui.end_row();
+            ui.label("");
+            ui.checkbox(&mut self.settings.voice_barge_in, "J'ai un casque : je peux couper Braise en parlant")
+                .on_hover_text("Sans casque, le micro entend Braise parler : laisse décoché.");
             ui.end_row();
         });
         match self.voice_inst.state() {
@@ -1487,6 +2020,38 @@ impl BraiseApp {
             .color(WEAK)
             .small(),
         );
+
+        // Vision
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.settings.vision, "Vision (le modèle peut lire tes images)");
+            match self.mmproj() {
+                Some(p) => {
+                    ui.label(RichText::new("✔ installée").color(OK)).on_hover_text(p.display().to_string());
+                }
+                None if self.settings.vision => {
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Télécharger la vision (610 Mo)").small())
+                        .on_hover_text("Fichier mmproj-F16.gguf du dépôt choisi ci-dessus")
+                        .clicked()
+                    {
+                        self.engine.stop();
+                        self.engine.download_model(&self.settings.hf_repo, "mmproj-F16.gguf", ctx);
+                    }
+                    if ui.small_button("Fichier…").on_hover_text("Choisir un fichier mmproj .gguf").clicked() {
+                        if let Some(p) = rfd::FileDialog::new().add_filter("mmproj GGUF", &["gguf"]).pick_file() {
+                            self.settings.mmproj_path = p.display().to_string();
+                        }
+                    }
+                }
+                None => {}
+            }
+        });
+        ui.label(
+            RichText::new("La vision occupe ≈ 0,6 Go de mémoire vidéo en plus. Redémarre le moteur après l'avoir activée.")
+                .color(WEAK)
+                .small(),
+        );
         ui.add_space(8.0);
 
         // Étape 3 : lancement
@@ -1607,9 +2172,75 @@ impl eframe::App for BraiseApp {
         self.poll(&ctx);
         self.voice_tick(&ctx);
 
+        // Fichiers glissés dans la fenêtre → pièces jointes
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect()
+        });
+        if !dropped.is_empty() && !self.running() {
+            self.add_attachments(dropped);
+        }
+        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+
+        // Mise à jour terminée → relancer Braise
+        let update_done = self.update_job.as_ref().and_then(|j| j.lock().unwrap().2.clone());
+        if let Some(res) = update_done {
+            self.update_job = None;
+            match res {
+                Ok(exe) => {
+                    self.save_current();
+                    self.engine.stop();
+                    rag::shutdown();
+                    self.voice = None;
+                    update::restart(&exe);
+                    std::process::exit(0);
+                }
+                Err(e) => self.install_msg = Some(Err(format!("Mise à jour impossible : {e}"))),
+            }
+        }
+
         egui::Panel::top("top")
             .frame(egui::Frame::new().fill(BG_DEEP).inner_margin(egui::Margin::symmetric(12, 8)))
             .show(ui, |ui| self.top_bar(ui));
+        if let Some(rel) = self.update_avail.clone() {
+            egui::Panel::top("update_banner")
+                .frame(egui::Frame::new().fill(Color32::from_rgb(52, 36, 20)).inner_margin(egui::Margin::symmetric(12, 6)))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("✨ Braise v{} est disponible (tu as la v{}).", rel.version, update::VERSION))
+                                .color(ACCENT)
+                                .strong(),
+                        );
+                        if let Some(job) = &self.update_job {
+                            let (d, t, _) = *job.lock().unwrap();
+                            ui.spinner();
+                            ui.label(format!(
+                                "Téléchargement… {}",
+                                if t > 0 { format!("{:.0} %", d as f64 / t as f64 * 100.0) } else { String::new() }
+                            ));
+                        } else {
+                            if ui.button(RichText::new("Mettre à jour et redémarrer").strong()).clicked() {
+                                self.start_update(&ctx);
+                            }
+                            if !rel.page.is_empty() {
+                                ui.hyperlink_to("Nouveautés", &rel.page);
+                            }
+                            if ui.button("Plus tard").clicked() {
+                                self.update_avail = None;
+                            }
+                        }
+                    });
+                    if let Some(Err(e)) = &self.install_msg {
+                        ui.label(RichText::new(e).color(ERR).small());
+                    }
+                    let _ = &rel.notes;
+                });
+        }
         if self.show_sidebar {
             egui::Panel::left("sidebar")
                 .resizable(true)
@@ -1628,20 +2259,68 @@ impl eframe::App for BraiseApp {
             self.settings_window(&ctx);
         }
         self.confirm_delete_window(&ctx);
+        if hovering {
+            // indication visuelle pendant qu'on glisse des fichiers
+            let rect = ctx.content_rect();
+            let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop")));
+            p.rect_filled(rect, 0.0, Color32::from_black_alpha(150));
+            p.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "Dépose tes fichiers ou images ici",
+                FontId::proportional(24.0),
+                ACCENT,
+            );
+        }
+        if self.rag_busy_or_update() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
         if self.running() || self.conn_rx.is_some() || self.engine.is_busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
     }
 
     fn on_exit(&mut self) {
+        self.save_current();
         self.engine.stop();
+        rag::shutdown();
     }
 }
 
 // ----------------------------------------------------------------- rendu
 
-fn render_entry(ui: &mut egui::Ui, e: &Entry, live: bool) {
+/// Affiche un élément de la conversation. Renvoie un tour à annuler si on clique sur « Annuler ».
+fn render_entry(ui: &mut egui::Ui, e: &Entry, live: bool, running: bool) -> Option<u64> {
+    let mut undo = None;
     match e {
+        Entry::Changes { turn, files, undone } => {
+            egui::Frame::new()
+                .fill(Color32::from_rgb(28, 32, 30))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(50, 70, 55)))
+                .corner_radius(6.0)
+                .inner_margin(8.0)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let title = format!("✏ {} fichier(s) modifié(s)", files.len());
+                        ui.label(RichText::new(title).color(if *undone { WEAK } else { OK }).strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if *undone {
+                                ui.label(RichText::new("annulé").color(WEAK).italics());
+                            } else if ui
+                                .add_enabled(!running, egui::Button::new("↶ Annuler ces modifications"))
+                                .on_hover_text("Remet ces fichiers exactement dans leur état d'avant cette réponse.\n(Les effets des commandes lancées ne sont pas annulés.)")
+                                .clicked()
+                            {
+                                undo = Some(*turn);
+                            }
+                        });
+                    });
+                    for f in files {
+                        ui.label(RichText::new(f).monospace().small().color(WEAK));
+                    }
+                });
+        }
         Entry::User(t) => {
             egui::Frame::new()
                 .fill(USER_BG)
@@ -1659,7 +2338,7 @@ fn render_entry(ui: &mut egui::Ui, e: &Entry, live: bool) {
             let (think, body) = split_think(text);
             let reasoning = if reasoning.is_empty() { think.unwrap_or("") } else { reasoning.as_str() };
             if text.is_empty() && reasoning.is_empty() {
-                return;
+                return None;
             }
             if !reasoning.trim().is_empty() {
                 egui::CollapsingHeader::new(RichText::new("Réflexion").color(WEAK).italics())
@@ -1721,6 +2400,7 @@ fn render_entry(ui: &mut egui::Ui, e: &Entry, live: bool) {
             ui.add(egui::Label::new(RichText::new(t).color(WEAK).italics()).wrap());
         }
     }
+    undo
 }
 
 /// Sépare un éventuel bloc <think>…</think> émis dans le texte.

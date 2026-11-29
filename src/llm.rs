@@ -42,6 +42,8 @@ pub fn estimate_tokens(messages: &[ChatMessage]) -> u64 {
                 content.len() + tool_calls.iter().map(|t| t.name.len() + t.arguments.len() + 20).sum::<usize>()
             }
             ChatMessage::Tool { content, .. } => content.len(),
+            // une image compte pour ≈ 800 tokens, pas pour la taille de son base64
+            ChatMessage::UserMedia { text, images } => text.len() + images.len() * 2400,
         } + 8)
         .sum();
     (chars / 3) as u64
@@ -51,6 +53,11 @@ pub fn estimate_tokens(messages: &[ChatMessage]) -> u64 {
 pub enum ChatMessage {
     System(String),
     User(String),
+    /// Message utilisateur avec images (URL data:image/...;base64,...)
+    UserMedia {
+        text: String,
+        images: Vec<String>,
+    },
     Assistant {
         content: String,
         tool_calls: Vec<ToolCall>,
@@ -62,10 +69,26 @@ pub enum ChatMessage {
 }
 
 impl ChatMessage {
+    /// Texte d'un message utilisateur (avec ou sans images).
+    pub fn user_text(&self) -> Option<&str> {
+        match self {
+            ChatMessage::User(t) => Some(t),
+            ChatMessage::UserMedia { text, .. } => Some(text),
+            _ => None,
+        }
+    }
+
     pub fn to_json(&self) -> Value {
         match self {
             ChatMessage::System(c) => json!({"role": "system", "content": c}),
             ChatMessage::User(c) => json!({"role": "user", "content": c}),
+            ChatMessage::UserMedia { text, images } => {
+                let mut parts = vec![json!({"type": "text", "text": text})];
+                for url in images {
+                    parts.push(json!({"type": "image_url", "image_url": {"url": url}}));
+                }
+                json!({"role": "user", "content": parts})
+            }
             ChatMessage::Assistant {
                 content,
                 tool_calls,

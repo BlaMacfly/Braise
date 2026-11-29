@@ -339,7 +339,7 @@ impl Engine {
     }
 
     /// Lance llama-server avec le modèle choisi.
-    pub fn start(&self, model: &Path, ctx_size: u32, gpu_layers: i32, ctx: &eframe::egui::Context) {
+    pub fn start(&self, model: &Path, mmproj: Option<&Path>, ctx_size: u32, gpu_layers: i32, ctx: &eframe::egui::Context) {
         if self.is_busy() {
             return;
         }
@@ -356,8 +356,11 @@ impl Engine {
         }
         let port = free_port();
         let mut cmd = Command::new(&exe);
-        cmd.args(["-m"])
-            .arg(model)
+        cmd.args(["-m"]).arg(model);
+        if let Some(mm) = mmproj.filter(|p| p.is_file()) {
+            cmd.arg("--mmproj").arg(mm); // vision : le modèle peut lire des images
+        }
+        cmd
             .args(["--jinja", "--host", "127.0.0.1", "--alias", MODEL_ALIAS])
             .args(["-c", &ctx_size.to_string()])
             .args(["-ngl", &gpu_layers.to_string()])
@@ -541,4 +544,20 @@ pub fn extract_zip(zip_path: &Path, dir: &Path) -> Result<(), String> {
     let f = fs::File::open(zip_path).map_err(|e| e.to_string())?;
     let mut archive = zip::ZipArchive::new(f).map_err(|e| format!("Archive invalide : {e}"))?;
     archive.extract(dir).map_err(|e| format!("Décompression impossible : {e}"))
+}
+/// Fichier de vision (mmproj) rangé à côté du modèle, s'il existe.
+pub fn find_mmproj(model: &Path) -> Option<PathBuf> {
+    let dir = model.parent()?;
+    let mut found: Vec<PathBuf> = fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let n = p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+            n.starts_with("mmproj") && n.ends_with(".gguf")
+        })
+        .collect();
+    // préférence : F16 (bon compromis), puis le reste
+    found.sort_by_key(|p| !p.to_string_lossy().to_lowercase().contains("f16"));
+    found.into_iter().next()
 }

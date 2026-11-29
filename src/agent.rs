@@ -51,6 +51,10 @@ pub struct AgentJob {
     pub web: bool,
     /// Taille du contexte du modèle en tokens (0 = inconnue, pas de compaction)
     pub ctx_tokens: u64,
+    /// Numéro du tour (sert à annuler les modifications de fichiers)
+    pub turn: u64,
+    /// Recherche sémantique disponible
+    pub rag: bool,
 }
 
 /// Garde la conversation sous la limite du contexte :
@@ -91,7 +95,7 @@ fn maybe_compact(job: &mut AgentJob, last_real: Option<u64>, emit: &dyn Fn(Agent
     }
 
     // 2. Résumer tout ce qui précède la demande en cours
-    let Some(cur) = job.history.iter().rposition(|m| matches!(m, ChatMessage::User(_))) else {
+    let Some(cur) = job.history.iter().rposition(|m| m.user_text().is_some()) else {
         return shrunk > 0;
     };
     if cur <= 1 {
@@ -111,6 +115,7 @@ fn maybe_compact(job: &mut AgentJob, last_real: Option<u64>, emit: &dyn Fn(Agent
     for m in &job.history[1..cur] {
         let (who, text) = match m {
             ChatMessage::User(t) => ("Utilisateur", t.clone()),
+            ChatMessage::UserMedia { text, images } => ("Utilisateur", format!("{text} [{} image(s) jointe(s)]", images.len())),
             ChatMessage::Assistant { content, tool_calls } => {
                 let calls: Vec<String> = tool_calls.iter().map(|c| format!("{}({})", c.name, c.arguments)).collect();
                 let calls = if calls.is_empty() { String::new() } else { format!(" [outils : {}]", calls.join(", ")) };
@@ -180,6 +185,21 @@ pub fn today() -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+/// Mémoire personnelle (fichier memoire.md), ajoutée aux deux prompts.
+fn memory_rules() -> String {
+    let m = tools::memory();
+    let m = m.trim();
+    let mut s = String::from(
+        "\n\nLong-term memory: use the remember tool to save lasting facts about the user when they ask you \
+         to remember something or state a durable preference.",
+    );
+    if !m.is_empty() {
+        let m: String = m.chars().take(4000).collect();
+        s.push_str(&format!("\n\n# What you know about the user (long-term memory)\n{m}"));
+    }
+    s
+}
+
 fn web_rules(web: bool) -> String {
     if web {
         "\n\nWeb access: you have web_search and fetch_url. Use them when the answer depends on recent or \
@@ -200,7 +220,7 @@ pub fn chat_system_prompt(web: bool) -> String {
          user's own computer. Today's date is {}. Answer clearly and concisely. Use Markdown when it helps \
          (lists, code blocks). Answer in the same language as the user (often French).{}",
         today(),
-        web_rules(web)
+        format!("{}{}", web_rules(web), memory_rules())
     )
 }
 
@@ -227,6 +247,7 @@ pub fn system_prompt(cwd: &Path, web: bool) -> String {
         today()
     );
     p.push_str(&web_rules(web));
+    p.push_str(&memory_rules());
     if let Ok(extra) = std::fs::read_to_string(cwd.join("BRAISE.md")) {
         p.push_str("\n\n# Project instructions (BRAISE.md)\n");
         p.push_str(&extra);
@@ -247,7 +268,7 @@ pub fn spawn(job: AgentJob, ctx: eframe::egui::Context) -> Receiver<AgentEvent> 
 }
 
 fn run(mut job: AgentJob, emit: &dyn Fn(AgentEvent)) {
-    let defs = tools::definitions(job.tools, job.web);
+    let defs = tools::definitions(job.tools, job.web, job.rag);
     let stopped = |j: &AgentJob| j.stop.load(Ordering::Relaxed);
     // Taille réelle de la dernière requête, donnée par le serveur
     let mut last_real: Option<u64> = None;
@@ -335,7 +356,7 @@ fn run(mut job: AgentJob, emit: &dyn Fn(AgentEvent)) {
                     if !allowed {
                         ("L'utilisateur a refusé cette action.".to_string(), true)
                     } else {
-                        match tools::execute(&call.name, &args, &job.cwd, &job.stop) {
+                        match tools::execute(&call.name, &args, &job.cwd, &job.stop, job.turn) {
                             Ok(o) => (o, false),
                             Err(e) => (e, true),
                         }
@@ -428,6 +449,8 @@ mod tests {
             tools: true,
             web: false,
             ctx_tokens: 0,
+            turn: 1,
+            rag: false,
         };
         let events = std::sync::Mutex::new(Vec::new());
         run(job, &|e| events.lock().unwrap().push(e));
@@ -455,14 +478,14 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.txt"), "un\r\ndeux\r\ntrois\r\ndeux\r\n").unwrap();
         let stop = AtomicBool::new(false);
-        let r = tools::execute("edit_file", &json!({"path":"a.txt","old_string":"deux","new_string":"2"}), &dir, &stop);
+        let r = tools::execute("edit_file", &json!({"path":"a.txt","old_string":"deux","new_string":"2"}), &dir, &stop, 1);
         assert!(r.is_err(), "doit refuser une occurrence non unique");
-        let r = tools::execute("edit_file", &json!({"path":"a.txt","old_string":"un\ndeux","new_string":"1\n2"}), &dir, &stop);
+        let r = tools::execute("edit_file", &json!({"path":"a.txt","old_string":"un\ndeux","new_string":"1\n2"}), &dir, &stop, 1);
         assert!(r.is_ok(), "{r:?}");
         assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "1\r\n2\r\ntrois\r\ndeux\r\n");
-        let out = tools::execute("run_command", &json!({"command":"Write-Output 'héllo'"}), &dir, &stop).unwrap();
+        let out = tools::execute("run_command", &json!({"command":"Write-Output 'héllo'"}), &dir, &stop, 1).unwrap();
         assert!(out.contains("héllo") && out.contains("Code de sortie : 0"), "{out}");
-        let out = tools::execute("search", &json!({"pattern":"tro.s"}), &dir, &stop).unwrap();
+        let out = tools::execute("search", &json!({"pattern":"tro.s"}), &dir, &stop, 1).unwrap();
         assert!(out.contains("a.txt:3"), "{out}");
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -504,6 +527,8 @@ mod tests {
             tools: false,
             web: false,
             ctx_tokens: ctx,
+            turn: 1,
+            rag: false,
         }
     }
 

@@ -5,9 +5,11 @@ mod app;
 mod engine;
 mod icon;
 mod llm;
+mod rag;
 mod settings;
 mod store;
 mod tools;
+mod update;
 mod voice;
 mod web;
 

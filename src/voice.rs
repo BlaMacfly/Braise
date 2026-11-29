@@ -391,6 +391,8 @@ impl Phase {
 
 pub enum VoiceEvent {
     Heard(String),
+    /// L'utilisateur parle par-dessus Braise : couper sa réponse
+    BargeIn,
     Error(String),
 }
 
@@ -408,10 +410,25 @@ pub struct VoiceRuntime {
     tts_gen: Arc<AtomicU64>,
     pub events: Receiver<VoiceEvent>,
     whisper: Arc<Mutex<Option<Child>>>,
+    barge_in: Arc<AtomicBool>,
+    ptt: Arc<AtomicBool>,
+    ptt_down: Arc<AtomicBool>,
 }
 
 impl VoiceRuntime {
-    pub fn start(stt: &str, voice: &str, lang: &str, speed: f32, ctx: &eframe::egui::Context) -> Result<Self, String> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn start(
+        stt: &str,
+        voice: &str,
+        lang: &str,
+        speed: f32,
+        push_to_talk: bool,
+        barge_in: bool,
+        ctx: &eframe::egui::Context,
+    ) -> Result<Self, String> {
+        let barge_in = Arc::new(AtomicBool::new(barge_in));
+        let ptt = Arc::new(AtomicBool::new(push_to_talk));
+        let ptt_down = Arc::new(AtomicBool::new(false));
         let whisper_exe = whisper_server().ok_or("whisper.cpp n'est pas installé")?;
         let piper = piper_exe().ok_or("Piper n'est pas installé")?;
         let stt_model = stt_model_path(stt);
@@ -483,6 +500,15 @@ impl VoiceRuntime {
             let (alive, listening, phase, ctx, ev_tx) =
                 (alive.clone(), listening.clone(), phase.clone(), ctx.clone(), ev_tx.clone());
             let in_queue = in_queue.clone();
+            let ctl = ListenCtl {
+                alive: alive.clone(),
+                listening: listening.clone(),
+                phase: phase.clone(),
+                barge_in: barge_in.clone(),
+                ptt: ptt.clone(),
+                ptt_down: ptt_down.clone(),
+                out_level: out_level.clone(),
+            };
             std::thread::spawn(move || {
                 // attendre que whisper-server réponde
                 let t0 = Instant::now();
@@ -498,10 +524,10 @@ impl VoiceRuntime {
                 }
                 if Phase::from_u8(phase.load(Ordering::Relaxed)) == Phase::Loading {
                     phase.store(Phase::Listening as u8, Ordering::Relaxed);
-                    listening.store(true, Ordering::Relaxed);
+                    listening.store(!ctl.ptt.load(Ordering::Relaxed), Ordering::Relaxed);
                 }
                 ctx.request_repaint();
-                listen_loop(port, &alive, &listening, &phase, &in_queue, &ev_tx, &ctx);
+                listen_loop(port, &ctl, &in_queue, &ev_tx, &ctx);
             });
         }
 
@@ -551,7 +577,25 @@ impl VoiceRuntime {
             tts_gen,
             events,
             whisper,
+            barge_in,
+            ptt,
+            ptt_down,
         })
+    }
+
+    /// Mode « appuyer pour parler » actif ?
+    pub fn is_ptt(&self) -> bool {
+        self.ptt.load(Ordering::Relaxed)
+    }
+
+    /// Touche / cercle enfoncé (mode appuyer pour parler).
+    pub fn ptt_press(&self, down: bool) {
+        self.ptt_down.store(down, Ordering::Relaxed);
+    }
+
+    pub fn set_modes(&self, push_to_talk: bool, barge_in: bool) {
+        self.ptt.store(push_to_talk, Ordering::Relaxed);
+        self.barge_in.store(barge_in, Ordering::Relaxed);
     }
 
     pub fn phase(&self) -> Phase {
@@ -579,7 +623,8 @@ impl VoiceRuntime {
             return; // le thread d'écoute démarrera tout seul
         }
         self.set_phase(Phase::Listening);
-        self.listening.store(true, Ordering::Relaxed);
+        // en mode « appuyer pour parler », le micro ne s'ouvre que touche enfoncée
+        self.listening.store(!self.is_ptt(), Ordering::Relaxed);
     }
 
     pub fn pause(&self) {
@@ -623,11 +668,22 @@ impl Drop for VoiceRuntime {
     }
 }
 
+/// Réglages partagés entre l'interface et le thread d'écoute.
+struct ListenCtl {
+    alive: Arc<AtomicBool>,
+    listening: Arc<AtomicBool>,
+    phase: Arc<AtomicU8>,
+    /// Casque : on peut couper Braise en parlant
+    barge_in: Arc<AtomicBool>,
+    /// Mode « appuyer pour parler »
+    ptt: Arc<AtomicBool>,
+    ptt_down: Arc<AtomicBool>,
+    out_level: Arc<AtomicU32>,
+}
+
 fn listen_loop(
     port: u16,
-    alive: &AtomicBool,
-    listening: &AtomicBool,
-    phase: &AtomicU8,
+    c: &ListenCtl,
     in_queue: &Mutex<VecDeque<f32>>,
     ev_tx: &Sender<VoiceEvent>,
     ctx: &eframe::egui::Context,
@@ -638,11 +694,45 @@ fn listen_loop(
     let mut preroll: VecDeque<Vec<f32>> = VecDeque::new();
     let mut speech: Option<Vec<f32>> = None;
     let (mut voiced, mut voiced_total, mut silence) = (0u32, 0u32, 0u32);
+    let mut ptt_buf: Vec<f32> = Vec::new();
+    let mut was_down = false;
     let client = http();
 
-    while alive.load(Ordering::Relaxed) {
+    while c.alive.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(20));
-        if !listening.load(Ordering::Relaxed) {
+
+        // --- Mode « appuyer pour parler » : on enregistre tant que la touche est enfoncée
+        if c.ptt.load(Ordering::Relaxed) {
+            let down = c.ptt_down.load(Ordering::Relaxed);
+            if down {
+                c.listening.store(true, Ordering::Relaxed);
+                ptt_buf.extend(in_queue.lock().unwrap().drain(..));
+                if !was_down {
+                    // appuyer pour parler coupe toujours la parole de Braise
+                    let _ = ev_tx.send(VoiceEvent::BargeIn);
+                    c.phase.store(Phase::Hearing as u8, Ordering::Relaxed);
+                    ctx.request_repaint();
+                }
+                was_down = true;
+            } else if was_down {
+                was_down = false;
+                c.listening.store(false, Ordering::Relaxed);
+                ptt_buf.extend(in_queue.lock().unwrap().drain(..));
+                let audio = std::mem::take(&mut ptt_buf);
+                if audio.len() > SR as usize * 4 / 10 {
+                    handle_utterance(&client, port, &audio, c, ev_tx, ctx);
+                } else {
+                    c.phase.store(Phase::Listening as u8, Ordering::Relaxed);
+                    ctx.request_repaint();
+                }
+            } else {
+                in_queue.lock().unwrap().clear();
+            }
+            continue;
+        }
+
+        // --- Mode automatique : détection de la parole
+        if !c.listening.load(Ordering::Relaxed) {
             in_queue.lock().unwrap().clear();
             pending.clear();
             preroll.clear();
@@ -654,7 +744,10 @@ fn listen_loop(
         while pending.len() >= FRAME {
             let f: Vec<f32> = pending.drain(..FRAME).collect();
             let rms = (f.iter().map(|x| x * x).sum::<f32>() / FRAME as f32).sqrt();
-            let th = (noise * 3.0).max(0.012);
+            let mut th = (noise * 3.0).max(0.012);
+            if load_level(&c.out_level) > 0.01 {
+                th = th.max(0.06); // Braise parle : on exige une voix nettement plus forte (écho)
+            }
             match speech.as_mut() {
                 None => {
                     if rms > th {
@@ -671,7 +764,11 @@ fn listen_loop(
                         speech = Some(preroll.drain(..).flatten().collect());
                         voiced_total = voiced;
                         silence = 0;
-                        phase.store(Phase::Hearing as u8, Ordering::Relaxed);
+                        let p = Phase::from_u8(c.phase.load(Ordering::Relaxed));
+                        if matches!(p, Phase::Thinking | Phase::Speaking) && c.barge_in.load(Ordering::Relaxed) {
+                            let _ = ev_tx.send(VoiceEvent::BargeIn);
+                        }
+                        c.phase.store(Phase::Hearing as u8, Ordering::Relaxed);
                         ctx.request_repaint();
                     }
                 }
@@ -689,35 +786,51 @@ fn listen_loop(
                         voiced = 0;
                         preroll.clear();
                         if voiced_total >= 8 {
-                            listening.store(false, Ordering::Relaxed);
-                            phase.store(Phase::Transcribing as u8, Ordering::Relaxed);
-                            ctx.request_repaint();
-                            match transcribe(&client, port, &audio) {
-                                Ok(t) if !t.is_empty() => {
-                                    phase.store(Phase::Thinking as u8, Ordering::Relaxed);
-                                    let _ = ev_tx.send(VoiceEvent::Heard(t));
-                                }
-                                Ok(_) => {
-                                    phase.store(Phase::Listening as u8, Ordering::Relaxed);
-                                    listening.store(true, Ordering::Relaxed);
-                                }
-                                Err(e) => {
-                                    let _ = ev_tx.send(VoiceEvent::Error(e));
-                                    phase.store(Phase::Listening as u8, Ordering::Relaxed);
-                                    listening.store(true, Ordering::Relaxed);
-                                }
-                            }
-                            ctx.request_repaint();
+                            handle_utterance(&client, port, &audio, c, ev_tx, ctx);
                             pending.clear();
                             break;
                         } else {
-                            phase.store(Phase::Listening as u8, Ordering::Relaxed);
+                            c.phase.store(Phase::Listening as u8, Ordering::Relaxed);
                         }
                     }
                 }
             }
         }
     }
+}
+
+/// Transcrit une phrase et la transmet à l'interface.
+fn handle_utterance(
+    client: &reqwest::blocking::Client,
+    port: u16,
+    audio: &[f32],
+    c: &ListenCtl,
+    ev_tx: &Sender<VoiceEvent>,
+    ctx: &eframe::egui::Context,
+) {
+    c.listening.store(false, Ordering::Relaxed);
+    c.phase.store(Phase::Transcribing as u8, Ordering::Relaxed);
+    ctx.request_repaint();
+    match transcribe(client, port, audio) {
+        Ok(t) if !t.is_empty() => {
+            c.phase.store(Phase::Thinking as u8, Ordering::Relaxed);
+            let _ = ev_tx.send(VoiceEvent::Heard(t));
+            // avec un casque, on continue d'écouter pendant que Braise répond
+            if c.barge_in.load(Ordering::Relaxed) && !c.ptt.load(Ordering::Relaxed) {
+                c.listening.store(true, Ordering::Relaxed);
+            }
+        }
+        Ok(_) => {
+            c.phase.store(Phase::Listening as u8, Ordering::Relaxed);
+            c.listening.store(!c.ptt.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+        Err(e) => {
+            let _ = ev_tx.send(VoiceEvent::Error(e));
+            c.phase.store(Phase::Listening as u8, Ordering::Relaxed);
+            c.listening.store(!c.ptt.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+    }
+    ctx.request_repaint();
 }
 
 fn transcribe(client: &reqwest::blocking::Client, port: u16, audio: &[f32]) -> Result<String, String> {

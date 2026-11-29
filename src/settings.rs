@@ -25,6 +25,19 @@ pub struct Settings {
     pub tts_speed: f32,
     /// Autorise le modèle à chercher sur le web et lire des pages
     pub web_access: bool,
+    /// Vision : charger le fichier mmproj pour que le modèle lise les images
+    pub vision: bool,
+    pub mmproj_path: String,
+    /// Voix : appuyer pour parler (Espace) au lieu de la détection automatique
+    pub voice_ptt: bool,
+    /// Voix : avec un casque, parler coupe la réponse de Braise
+    pub voice_barge_in: bool,
+    /// Recherche sémantique dans le projet (onglet Codage)
+    pub rag_enabled: bool,
+    pub rag_model: String,
+    pub rag_gpu: bool,
+    /// Vérifier les mises à jour au démarrage
+    pub update_check: bool,
 }
 
 impl Default for Settings {
@@ -51,6 +64,14 @@ impl Default for Settings {
             voice_lang: "fr".into(),
             tts_speed: 1.0,
             web_access: true,
+            vision: true,
+            mmproj_path: String::new(),
+            voice_ptt: false,
+            voice_barge_in: false,
+            rag_enabled: true,
+            rag_model: "nomic".into(),
+            rag_gpu: false,
+            update_check: true,
         }
     }
 }

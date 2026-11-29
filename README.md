@@ -9,6 +9,11 @@ Assistant IA **100 % local**, écrit en Rust (egui). Il fait tourner le modèle 
 - **Mode vocal** (🎤) : tu parles, Braise répond à voix haute, comme le mode vocal de ChatGPT. Tout reste local.
 - **Conversations sauvegardées** : la liste à gauche (bouton 💬 pour l'afficher ou la masquer) garde toutes tes discussions, une liste par onglet. Clique pour en reprendre une. Clic droit pour la renommer ou la supprimer. Tout est enregistré automatiquement dans `%APPDATA%\Braise\conversations\`.
 - **Mémoire du modèle** : la jauge « Mémoire » en bas à droite montre la place occupée dans le contexte, d'après les chiffres réels du serveur, ainsi que la vitesse en tokens/s. Vers 70 %, Braise raccourcit les anciennes sorties d'outils, puis résume automatiquement le début de la conversation, pour que les longues sessions ne plantent pas.
+- **Images (vision)** : glisse une capture d'écran ou une photo dans la fenêtre, colle-la avec Ctrl+V (ou le bouton 🖼 Coller), et Braise l'analyse. Pour l'activer : Moteur & réglages → 2. Modèle → *Télécharger la vision* (610 Mo, fichier `mmproj`).
+- **Fichiers joints** : glisse des fichiers texte, de code ou des logs dans la fenêtre, ou utilise 📎 Joindre. Leur contenu est envoyé avec ton message (300 Ko max par fichier).
+- **Annuler les modifications** : après une réponse qui a modifié des fichiers, un encadré « ✏ fichiers modifiés » propose *↶ Annuler ces modifications*. Les fichiers reviennent exactement à leur état d'avant, et les fichiers créés sont supprimés. Les effets des commandes lancées ne sont pas annulés.
+- **Mémoire personnelle** : dis « retiens que… » et Braise s'en souvient dans toutes les conversations. Les faits sont rangés dans `%APPDATA%\Braise\memoire.md`, modifiable depuis les réglages.
+- **Recherche par le sens** (onglet Codage) : Braise retrouve le code pertinent même sans connaître les noms exacts (« où sont validées les sessions ? »). Il utilise un petit modèle d'embeddings local (Nomic, 139 Mo, ou Qwen3, 610 Mo) et un index du projet mis à jour automatiquement.
 - **Recherche web** (🌐) : dans les deux onglets, le modèle peut chercher sur internet (DuckDuckGo, sans clé API) et lire des pages, puis il cite ses sources. Tu peux le couper avec la case « 🌐 Recherche web » sous la zone de saisie. Le modèle reste local, mais tes recherches et les pages consultées passent par internet. Par sécurité, il ne peut pas ouvrir d'adresses de ton réseau local (localhost, 192.168.x.x…).
 
 ## Démarrage
@@ -23,6 +28,10 @@ Au premier lancement, la fenêtre **Moteur & réglages** s'ouvre :
 2. **Modèle** → *Télécharger* `Inkling-2-Mini-UD-Q4_K_M.gguf` (16,6 Go, tient entièrement dans les 20 Go de VRAM). Le téléchargement reprend là où il s'est arrêté si tu l'interromps. Tu peux aussi choisir un `.gguf` déjà présent sur ton PC : Braise détecte les modèles de LM Studio.
 3. Le moteur démarre tout seul. Le point vert en haut à droite indique que c'est prêt. Aux lancements suivants, il redémarre automatiquement.
 
+**Installer Braise sur le PC** : Moteur & réglages → Installation et mises à jour → *Installer Braise sur ce PC*. Braise est copié dans `%LOCALAPPDATA%\Programs\Braise` et ajouté au menu Démarrer, avec un raccourci sur le Bureau en option.
+
+**Mises à jour** : au démarrage, Braise vérifie s'il existe une nouvelle version sur GitHub. Si oui, une bannière propose *Mettre à jour et redémarrer*. Tout se fait automatiquement, et tes réglages, modèles et conversations sont conservés.
+
 Tout est installé dans `%LOCALAPPDATA%\Braise\` (moteur, modèles, voix). Les réglages sont dans `%APPDATA%\Braise\settings.json`.
 
 Tu préfères garder LM Studio ou Ollama ? Choisis **Serveur externe** dans les réglages.
@@ -35,6 +44,12 @@ Tu préfères garder LM Studio ou Ollama ? Choisis **Serveur externe** dans les 
    - *Interrompre* coupe sa réponse.
    - *Terminer le mode vocal* (ou Échap) revient au clavier.
    - Le code n'est pas lu à voix haute : il s'affiche à l'écran.
+
+Deux modes d'écoute :
+- **Automatique** : Braise détecte quand tu parles.
+- **Appuyer pour parler** : maintiens Espace (ou le cercle) pendant que tu parles, relâche pour envoyer. Appuyer coupe aussi la réponse en cours.
+
+Avec un casque, coche « je peux couper Braise en parlant » : tu l'interromps simplement en parlant, comme dans ChatGPT.
 
 Réglages : modèle de reconnaissance (Small conseillé, Large v3 Turbo plus précis), langue, voix (Siwis, Tom, UPMC, Gilles) et vitesse. Le micro et les haut-parleurs utilisés sont ceux par défaut de Windows. Prends un casque si le micro capte trop la voix de Braise.
 
@@ -57,6 +72,8 @@ Réglages : modèle de reconnaissance (Small conseillé, Large v3 Turbo plus pr�
 | `run_command` | commande PowerShell | **oui** |
 | `web_search` | recherche DuckDuckGo (aussi dans l'onglet Chat) | non |
 | `fetch_url` | lire une page web en texte (aussi dans l'onglet Chat) | non |
+| `semantic_search` | chercher dans le projet par le sens | non |
+| `remember` | retenir un fait dans la mémoire personnelle (les deux onglets) | non |
 
 ## Code
 
@@ -68,8 +85,10 @@ Réglages : modèle de reconnaissance (Small conseillé, Large v3 Turbo plus pr�
 - `src/tools.rs` : outils (fichiers, commandes, web)
 - `src/web.rs` : recherche DuckDuckGo et lecture de pages (HTML → texte)
 - `src/store.rs` : sauvegarde des conversations
+- `src/rag.rs` : recherche sémantique (embeddings locaux, index du projet)
+- `src/update.rs` : mises à jour GitHub et installation (raccourcis)
 - `src/icon.rs` + `build.rs` : icône dessinée par le code
-- `cargo test` : 17 tests (boucle agent, compaction du contexte, sauvegarde des conversations, outils, voix, web…). `cargo test -- --ignored` lance en plus une vraie recherche web.
+- `cargo test` : 23 tests (boucle agent, compaction, sauvegarde, annulation des modifications, outils, voix, web, recherche sémantique, versions…). `cargo test -- --ignored` lance en plus une vraie recherche web.
 
 ## Licence
 
