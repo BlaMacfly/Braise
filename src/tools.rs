@@ -30,12 +30,12 @@ pub fn definitions(files: bool, web: bool) -> Value {
 
 fn web_definitions() -> Value {
     json!([
-        tool("web_search", "Search the web (DuckDuckGo). Use it for recent information, documentation, error messages, library versions, news, or anything you are not sure about. Returns titles, URLs and snippets.",
+        tool("web_search", "Search the web (DuckDuckGo). Returns titles, URLs, snippets AND relevant excerpts already read from the top 2 pages, so you can usually answer right away. Use it for recent information, documentation, error messages, versions or news.",
             json!({"type": "object", "properties": {
                 "query": {"type": "string", "description": "Search query, concise keywords work best"},
-                "max_results": {"type": "integer", "description": "Number of results (default 8, max 15)"}
+                "max_results": {"type": "integer", "description": "Number of results (default 5, max 10)"}
             }, "required": ["query"]})),
-        tool("fetch_url", "Download a web page and return its readable text. Use after web_search to read the most relevant results.",
+        tool("fetch_url", "Read one web page in full (long, slow). Only use it when the excerpts from web_search are not enough.",
             json!({"type": "object", "properties": {
                 "url": {"type": "string", "description": "Full http(s) URL"}
             }, "required": ["url"]})),
@@ -165,7 +165,7 @@ pub fn execute(name: &str, args: &Value, cwd: &Path, stop: &AtomicBool) -> Resul
         "run_command" => run_command(args, cwd, stop),
         "web_search" => crate::web::search(
             req(args, "query")?,
-            args["max_results"].as_u64().unwrap_or(8).clamp(1, 15) as usize,
+            args["max_results"].as_u64().unwrap_or(5).clamp(1, 10) as usize,
         ),
         "fetch_url" => crate::web::fetch(req(args, "url")?),
         other => Err(format!("Outil inconnu : {other}")),
