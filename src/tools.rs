@@ -1,0 +1,443 @@
+//! Outils que le modèle peut utiliser : lire, écrire, modifier, lister, chercher, exécuter.
+
+use serde_json::{Value, json};
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+const MAX_OUTPUT: usize = 30_000;
+const MAX_MATCHES: usize = 200;
+
+fn tool(name: &str, desc: &str, params: Value) -> Value {
+    json!({"type": "function", "function": {"name": name, "description": desc, "parameters": params}})
+}
+
+/// Outils proposés au modèle : fichiers/commandes (onglet Codage) et/ou web.
+pub fn definitions(files: bool, web: bool) -> Value {
+    let mut all = Vec::new();
+    if files {
+        all.extend(file_definitions().as_array().cloned().unwrap_or_default());
+    }
+    if web {
+        all.extend(web_definitions().as_array().cloned().unwrap_or_default());
+    }
+    Value::Array(all)
+}
+
+fn web_definitions() -> Value {
+    json!([
+        tool("web_search", "Search the web (DuckDuckGo). Use it for recent information, documentation, error messages, library versions, news, or anything you are not sure about. Returns titles, URLs and snippets.",
+            json!({"type": "object", "properties": {
+                "query": {"type": "string", "description": "Search query, concise keywords work best"},
+                "max_results": {"type": "integer", "description": "Number of results (default 8, max 15)"}
+            }, "required": ["query"]})),
+        tool("fetch_url", "Download a web page and return its readable text. Use after web_search to read the most relevant results.",
+            json!({"type": "object", "properties": {
+                "url": {"type": "string", "description": "Full http(s) URL"}
+            }, "required": ["url"]})),
+    ])
+}
+
+fn file_definitions() -> Value {
+    json!([
+        tool("read_file", "Read a text file. Returns its lines prefixed with line numbers. Always read a file before editing it.",
+            json!({"type": "object", "properties": {
+                "path": {"type": "string", "description": "File path, relative to the working directory or absolute"},
+                "offset": {"type": "integer", "description": "1-based line number to start from (optional)"},
+                "limit": {"type": "integer", "description": "Maximum number of lines to read (default 2000)"}
+            }, "required": ["path"]})),
+        tool("write_file", "Create a file or completely overwrite it with new content. Parent folders are created automatically.",
+            json!({"type": "object", "properties": {
+                "path": {"type": "string"},
+                "content": {"type": "string", "description": "Full new content of the file"}
+            }, "required": ["path", "content"]})),
+        tool("edit_file", "Replace an exact text fragment in a file. old_string must match the file exactly (whitespace included) and be unique unless replace_all is true.",
+            json!({"type": "object", "properties": {
+                "path": {"type": "string"},
+                "old_string": {"type": "string", "description": "Exact text to replace"},
+                "new_string": {"type": "string", "description": "Replacement text"},
+                "replace_all": {"type": "boolean", "description": "Replace every occurrence (default false)"}
+            }, "required": ["path", "old_string", "new_string"]})),
+        tool("list_dir", "List the entries of a directory (folders end with /).",
+            json!({"type": "object", "properties": {
+                "path": {"type": "string", "description": "Directory (default: working directory)"}
+            }})),
+        tool("find_files", "Find files by glob pattern, e.g. \"**/*.rs\" or \"src/**/mod.rs\". Respects .gitignore.",
+            json!({"type": "object", "properties": {
+                "pattern": {"type": "string"},
+                "path": {"type": "string", "description": "Directory to search in (default: working directory)"}
+            }, "required": ["pattern"]})),
+        tool("search", "Search file contents with a regular expression. Returns file:line: text matches. Respects .gitignore.",
+            json!({"type": "object", "properties": {
+                "pattern": {"type": "string", "description": "Regular expression"},
+                "path": {"type": "string", "description": "File or directory to search (default: working directory)"},
+                "glob": {"type": "string", "description": "Only search files matching this glob, e.g. \"*.py\""},
+                "case_insensitive": {"type": "boolean"}
+            }, "required": ["pattern"]})),
+        tool("run_command", "Run a shell command in the working directory and return its output. On Windows this is PowerShell. Do not start long-running servers.",
+            json!({"type": "object", "properties": {
+                "command": {"type": "string"},
+                "timeout_secs": {"type": "integer", "description": "Timeout in seconds (default 120, max 600)"}
+            }, "required": ["command"]})),
+    ])
+}
+
+/// Outils qui modifient quelque chose : il faut l'accord de l'utilisateur.
+pub fn needs_approval(name: &str) -> bool {
+    matches!(name, "write_file" | "edit_file" | "run_command")
+}
+
+fn s<'a>(args: &'a Value, k: &str) -> &'a str {
+    args.get(k).and_then(|v| v.as_str()).unwrap_or("")
+}
+
+/// Résumé court affiché dans l'interface.
+pub fn summary(name: &str, args: &Value) -> String {
+    match name {
+        "read_file" => format!("Lire  {}", s(args, "path")),
+        "write_file" => format!("Écrire  {}", s(args, "path")),
+        "edit_file" => format!("Modifier  {}", s(args, "path")),
+        "list_dir" => format!("Lister  {}", or_dot(s(args, "path"))),
+        "find_files" => format!("Trouver  {}", s(args, "pattern")),
+        "search" => format!("Chercher  «{}»", s(args, "pattern")),
+        "web_search" => format!("Recherche web  «{}»", s(args, "query")),
+        "fetch_url" => format!("Lire la page  {}", truncate_chars(s(args, "url"), 100)),
+        "run_command" => {
+            let c = s(args, "command").lines().next().unwrap_or("");
+            format!("Exécuter  {}", truncate_chars(c, 120))
+        }
+        other => other.to_string(),
+    }
+}
+
+fn or_dot(p: &str) -> &str {
+    if p.is_empty() { "." } else { p }
+}
+
+fn truncate_chars(t: &str, n: usize) -> String {
+    if t.chars().count() <= n {
+        t.to_string()
+    } else {
+        format!("{}…", t.chars().take(n).collect::<String>())
+    }
+}
+
+fn clip(mut out: String) -> String {
+    if out.len() > MAX_OUTPUT {
+        let total = out.len();
+        let mut cut = MAX_OUTPUT;
+        while !out.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out.truncate(cut);
+        out.push_str(&format!("\n… (sortie tronquée, {total} octets au total)"));
+    }
+    out
+}
+
+fn resolve(cwd: &Path, p: &str) -> PathBuf {
+    let p = p.trim();
+    if p.is_empty() {
+        return cwd.to_path_buf();
+    }
+    let path = Path::new(p);
+    if path.is_absolute() { path.to_path_buf() } else { cwd.join(path) }
+}
+
+fn req<'a>(args: &'a Value, k: &str) -> Result<&'a str, String> {
+    args.get(k)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| format!("Paramètre manquant : {k}"))
+}
+
+pub fn execute(name: &str, args: &Value, cwd: &Path, stop: &AtomicBool) -> Result<String, String> {
+    let out = match name {
+        "read_file" => read_file(args, cwd),
+        "write_file" => write_file(args, cwd),
+        "edit_file" => edit_file(args, cwd),
+        "list_dir" => list_dir(args, cwd),
+        "find_files" => find_files(args, cwd, stop),
+        "search" => search(args, cwd, stop),
+        "run_command" => run_command(args, cwd, stop),
+        "web_search" => crate::web::search(
+            req(args, "query")?,
+            args["max_results"].as_u64().unwrap_or(8).clamp(1, 15) as usize,
+        ),
+        "fetch_url" => crate::web::fetch(req(args, "url")?),
+        other => Err(format!("Outil inconnu : {other}")),
+    }?;
+    Ok(clip(out))
+}
+
+fn read_text(path: &Path) -> Result<String, String> {
+    let bytes = fs::read(path).map_err(|e| format!("Lecture impossible de {} : {e}", path.display()))?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn read_file(args: &Value, cwd: &Path) -> Result<String, String> {
+    let path = resolve(cwd, req(args, "path")?);
+    if path.is_dir() {
+        return Err(format!("{} est un dossier, utilise list_dir", path.display()));
+    }
+    let text = read_text(&path)?;
+    if text.is_empty() {
+        return Ok("(fichier vide)".into());
+    }
+    let offset = args["offset"].as_u64().unwrap_or(1).max(1) as usize;
+    let limit = args["limit"].as_u64().unwrap_or(2000).max(1) as usize;
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = String::new();
+    for (i, l) in lines.iter().enumerate().skip(offset - 1).take(limit) {
+        out.push_str(&format!("{:>5}\t{}\n", i + 1, l.trim_end_matches('\r')));
+    }
+    if offset - 1 + limit < lines.len() {
+        out.push_str(&format!("… ({} lignes au total, utilise offset pour lire la suite)\n", lines.len()));
+    }
+    Ok(out)
+}
+
+fn write_file(args: &Value, cwd: &Path) -> Result<String, String> {
+    let path = resolve(cwd, req(args, "path")?);
+    let content = req(args, "content")?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Création du dossier impossible : {e}"))?;
+    }
+    fs::write(&path, content).map_err(|e| format!("Écriture impossible : {e}"))?;
+    Ok(format!("Fichier écrit : {} ({} lignes)", path.display(), content.lines().count()))
+}
+
+fn edit_file(args: &Value, cwd: &Path) -> Result<String, String> {
+    let path = resolve(cwd, req(args, "path")?);
+    let mut old = req(args, "old_string")?.to_string();
+    let mut new = req(args, "new_string")?.to_string();
+    let replace_all = args["replace_all"].as_bool().unwrap_or(false);
+    if old.is_empty() {
+        return Err("old_string est vide. Pour créer un fichier, utilise write_file.".into());
+    }
+    let text = read_text(&path)?;
+    let mut count = text.matches(&old).count();
+    // Fichiers Windows (CRLF) : le modèle envoie souvent du LF
+    if count == 0 && text.contains("\r\n") && !old.contains("\r\n") {
+        let o2 = old.replace('\n', "\r\n");
+        let c2 = text.matches(&o2).count();
+        if c2 > 0 {
+            old = o2;
+            new = new.replace('\n', "\r\n");
+            count = c2;
+        }
+    }
+    if count == 0 {
+        return Err("old_string introuvable dans le fichier. Relis le fichier et copie le texte exact.".into());
+    }
+    if count > 1 && !replace_all {
+        return Err(format!(
+            "old_string apparaît {count} fois. Ajoute du contexte pour le rendre unique, ou mets replace_all à true."
+        ));
+    }
+    let result = if replace_all { text.replace(&old, &new) } else { text.replacen(&old, &new, 1) };
+    fs::write(&path, result).map_err(|e| format!("Écriture impossible : {e}"))?;
+    Ok(format!("{} : {} remplacement(s) effectué(s)", path.display(), if replace_all { count } else { 1 }))
+}
+
+fn list_dir(args: &Value, cwd: &Path) -> Result<String, String> {
+    let path = resolve(cwd, s(args, "path"));
+    let rd = fs::read_dir(&path).map_err(|e| format!("Impossible de lister {} : {e}", path.display()))?;
+    let mut entries: Vec<(bool, String)> = rd
+        .filter_map(|e| e.ok())
+        .map(|e| (e.path().is_dir(), e.file_name().to_string_lossy().into_owned()))
+        .collect();
+    entries.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+    if entries.is_empty() {
+        return Ok("(dossier vide)".into());
+    }
+    let n = entries.len();
+    let mut out: String = entries
+        .into_iter()
+        .take(500)
+        .map(|(d, name)| if d { format!("{name}/\n") } else { format!("{name}\n") })
+        .collect();
+    if n > 500 {
+        out.push_str(&format!("… ({n} entrées au total)\n"));
+    }
+    Ok(out)
+}
+
+fn rel(root: &Path, p: &Path) -> String {
+    p.strip_prefix(root).unwrap_or(p).to_string_lossy().replace('\\', "/")
+}
+
+fn glob_matcher(pattern: &str) -> Result<globset::GlobMatcher, String> {
+    globset::GlobBuilder::new(pattern)
+        .case_insensitive(cfg!(windows))
+        .build()
+        .map(|g| g.compile_matcher())
+        .map_err(|e| format!("Motif glob invalide : {e}"))
+}
+
+fn find_files(args: &Value, cwd: &Path, stop: &AtomicBool) -> Result<String, String> {
+    let pattern = req(args, "pattern")?;
+    let root = resolve(cwd, s(args, "path"));
+    let m = glob_matcher(pattern)?;
+    let name_only = !pattern.contains('/');
+    let mut found = Vec::new();
+    for entry in ignore::WalkBuilder::new(&root).hidden(false).build().flatten() {
+        if stop.load(Ordering::Relaxed) || found.len() >= 500 {
+            break;
+        }
+        if !entry.file_type().is_some_and(|t| t.is_file()) {
+            continue;
+        }
+        let r = rel(&root, entry.path());
+        let hit = m.is_match(&r) || (name_only && m.is_match(entry.file_name()));
+        if hit {
+            found.push(r);
+        }
+    }
+    if found.is_empty() {
+        return Ok("Aucun fichier trouvé.".into());
+    }
+    Ok(found.join("\n"))
+}
+
+fn search(args: &Value, cwd: &Path, stop: &AtomicBool) -> Result<String, String> {
+    let pattern = req(args, "pattern")?;
+    let re = regex::RegexBuilder::new(pattern)
+        .case_insensitive(args["case_insensitive"].as_bool().unwrap_or(false))
+        .build()
+        .map_err(|e| format!("Expression régulière invalide : {e}"))?;
+    let root = resolve(cwd, s(args, "path"));
+    let filter = match s(args, "glob") {
+        "" => None,
+        g => Some(glob_matcher(g)?),
+    };
+    let base = if root.is_file() { root.parent().unwrap_or(cwd).to_path_buf() } else { root.clone() };
+    let mut out = Vec::new();
+    'walk: for entry in ignore::WalkBuilder::new(&root).build().flatten() {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        if !entry.file_type().is_some_and(|t| t.is_file()) {
+            continue;
+        }
+        if let Some(f) = &filter {
+            if !f.is_match(entry.file_name()) && !f.is_match(rel(&base, entry.path())) {
+                continue;
+            }
+        }
+        if entry.metadata().map(|m| m.len() > 2_000_000).unwrap_or(true) {
+            continue;
+        }
+        let Ok(bytes) = fs::read(entry.path()) else { continue };
+        if bytes.contains(&0) {
+            continue; // binaire
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        for (i, line) in text.lines().enumerate() {
+            if re.is_match(line) {
+                out.push(format!("{}:{}: {}", rel(&base, entry.path()), i + 1, truncate_chars(line.trim(), 300)));
+                if out.len() >= MAX_MATCHES {
+                    out.push(format!("… (limite de {MAX_MATCHES} résultats atteinte)"));
+                    break 'walk;
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        return Ok("Aucun résultat.".into());
+    }
+    Ok(out.join("\n"))
+}
+
+fn run_command(args: &Value, cwd: &Path, stop: &AtomicBool) -> Result<String, String> {
+    let command = req(args, "command")?;
+    let timeout = Duration::from_secs(args["timeout_secs"].as_u64().unwrap_or(120).clamp(1, 600));
+
+    let mut cmd = if cfg!(windows) {
+        let mut c = Command::new("powershell.exe");
+        c.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!("[Console]::OutputEncoding=[Text.Encoding]::UTF8; {command}"),
+        ]);
+        c
+    } else {
+        let mut c = Command::new("sh");
+        c.args(["-c", command]);
+        c
+    };
+    cmd.current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+
+    let mut child = cmd.spawn().map_err(|e| format!("Lancement impossible : {e}"))?;
+    let (tx_out, rx_out) = mpsc::channel();
+    let (tx_err, rx_err) = mpsc::channel();
+    let mut so = child.stdout.take().unwrap();
+    let mut se = child.stderr.take().unwrap();
+    std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = so.read_to_end(&mut b);
+        let _ = tx_out.send(b);
+    });
+    std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = se.read_to_end(&mut b);
+        let _ = tx_err.send(b);
+    });
+
+    let start = Instant::now();
+    let mut note = String::new();
+    let status = loop {
+        if let Some(st) = child.try_wait().map_err(|e| e.to_string())? {
+            break Some(st);
+        }
+        if stop.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            note = "Interrompu par l'utilisateur.".into();
+            break child.wait().ok();
+        }
+        if start.elapsed() > timeout {
+            let _ = child.kill();
+            note = format!("Délai dépassé ({} s), commande arrêtée.", timeout.as_secs());
+            break child.wait().ok();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    // Si un sous-processus garde les tuyaux ouverts, on n'attend pas indéfiniment.
+    let wait = Duration::from_secs(3);
+    let stdout = String::from_utf8_lossy(&rx_out.recv_timeout(wait).unwrap_or_default()).into_owned();
+    let stderr = String::from_utf8_lossy(&rx_err.recv_timeout(wait).unwrap_or_default()).into_owned();
+
+    let code = status.and_then(|s| s.code()).map(|c| c.to_string()).unwrap_or("?".into());
+    let mut out = format!("Code de sortie : {code}\n");
+    if !note.is_empty() {
+        out.push_str(&note);
+        out.push('\n');
+    }
+    if !stdout.trim().is_empty() {
+        out.push_str("--- stdout ---\n");
+        out.push_str(stdout.trim_end());
+        out.push('\n');
+    }
+    if !stderr.trim().is_empty() {
+        out.push_str("--- stderr ---\n");
+        out.push_str(stderr.trim_end());
+        out.push('\n');
+    }
+    if stdout.trim().is_empty() && stderr.trim().is_empty() {
+        out.push_str("(aucune sortie)\n");
+    }
+    Ok(out)
+}

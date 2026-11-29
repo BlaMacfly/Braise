@@ -1,0 +1,542 @@
+//! Moteur intégré : Braise télécharge llama.cpp (build Vulkan, marche sur AMD/NVIDIA/Intel)
+//! et un modèle GGUF, puis lance `llama-server` en arrière-plan. Plus besoin de LM Studio.
+
+use serde_json::Value;
+use std::collections::VecDeque;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const UA: &str = "braise-local-assistant";
+pub const MODEL_ALIAS: &str = "inkling-2-mini";
+
+#[derive(Clone, PartialEq)]
+pub enum State {
+    Idle,
+    Busy { what: String, done: u64, total: u64 },
+    Starting,
+    Running { port: u16 },
+    Error(String),
+}
+
+#[derive(Clone)]
+pub struct RemoteFile {
+    pub name: String,
+    pub size: u64,
+}
+
+struct Shared {
+    state: State,
+    log: VecDeque<String>,
+    remote_files: Vec<RemoteFile>,
+    remote_error: Option<String>,
+    last_download: Option<PathBuf>,
+}
+
+pub struct Engine {
+    shared: Arc<Mutex<Shared>>,
+    child: Arc<Mutex<Option<Child>>>,
+    cancel: Arc<AtomicBool>,
+}
+
+pub fn data_dir() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Braise")
+}
+
+pub fn models_dir() -> PathBuf {
+    data_dir().join("models")
+}
+
+fn llama_dir() -> PathBuf {
+    data_dir().join("llama.cpp")
+}
+
+fn exe_name() -> &'static str {
+    if cfg!(windows) { "llama-server.exe" } else { "llama-server" }
+}
+
+/// Chemin de llama-server s'il est installé.
+pub fn server_exe() -> Option<PathBuf> {
+    find_file(&llama_dir(), exe_name())
+}
+
+pub fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
+    for e in fs::read_dir(dir).ok()?.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            if let Some(f) = find_file(&p, name) {
+                return Some(f);
+            }
+        } else if p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(name)) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+pub fn installed_version() -> Option<String> {
+    fs::read_to_string(llama_dir().join("version.txt"))
+        .ok()
+        .map(|s| s.trim().to_string())
+}
+
+/// Modèles GGUF déjà présents sur le PC (dossier Braise + LM Studio).
+pub fn local_models() -> Vec<(PathBuf, u64)> {
+    let mut roots = vec![models_dir()];
+    if let Some(home) = dirs::home_dir() {
+        roots.push(home.join(".lmstudio").join("models"));
+        roots.push(home.join(".cache").join("lm-studio").join("models"));
+    }
+    let mut out = Vec::new();
+    for r in roots {
+        collect_gguf(&r, &mut out, 0);
+    }
+    out.sort();
+    out.dedup_by(|a, b| a.0 == b.0);
+    out
+}
+
+fn collect_gguf(dir: &Path, out: &mut Vec<(PathBuf, u64)>, depth: u32) {
+    if depth > 5 {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            collect_gguf(&p, out, depth + 1);
+        } else {
+            let name = p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+            let is_part = name.contains("-of-") && !name.contains("-00001-of-");
+            if name.ends_with(".gguf") && !name.starts_with("mmproj") && !name.contains("imatrix") && !is_part {
+                let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+                // Ignore les petits fichiers auxiliaires (draft models, etc.)
+                if size > 1_000_000_000 {
+                    out.push((p, size));
+                }
+            }
+        }
+    }
+}
+
+pub fn http() -> reqwest::blocking::Client {
+    reqwest::blocking::Client::builder()
+        .user_agent(UA)
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(Option::<Duration>::None)
+        .build()
+        .expect("client HTTP")
+}
+
+impl Engine {
+    pub fn new() -> Self {
+        Self {
+            shared: Arc::new(Mutex::new(Shared {
+                state: State::Idle,
+                log: VecDeque::new(),
+                remote_files: Vec::new(),
+                remote_error: None,
+                last_download: None,
+            })),
+            child: Arc::new(Mutex::new(None)),
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn state(&self) -> State {
+        self.shared.lock().unwrap().state.clone()
+    }
+
+    pub fn is_busy(&self) -> bool {
+        matches!(self.state(), State::Busy { .. } | State::Starting)
+    }
+
+    pub fn base_url(&self) -> Option<String> {
+        match self.state() {
+            State::Running { port } => Some(format!("http://127.0.0.1:{port}/v1")),
+            _ => None,
+        }
+    }
+
+    pub fn log_text(&self) -> String {
+        self.shared.lock().unwrap().log.iter().cloned().collect::<Vec<_>>().join("\n")
+    }
+
+    pub fn remote_files(&self) -> (Vec<RemoteFile>, Option<String>) {
+        let s = self.shared.lock().unwrap();
+        (s.remote_files.clone(), s.remote_error.clone())
+    }
+
+    /// Chemin du dernier modèle téléchargé (à récupérer une fois par l'interface).
+    pub fn take_downloaded(&self) -> Option<PathBuf> {
+        self.shared.lock().unwrap().last_download.take()
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    fn set(shared: &Arc<Mutex<Shared>>, st: State, ctx: &eframe::egui::Context) {
+        shared.lock().unwrap().state = st;
+        ctx.request_repaint();
+    }
+
+    fn log(shared: &Arc<Mutex<Shared>>, line: String) {
+        let mut s = shared.lock().unwrap();
+        s.log.push_back(line);
+        while s.log.len() > 400 {
+            s.log.pop_front();
+        }
+    }
+
+    /// Récupère la liste des fichiers GGUF d'un dépôt Hugging Face.
+    pub fn fetch_remote_files(&self, repo: &str, ctx: &eframe::egui::Context) {
+        let shared = self.shared.clone();
+        let repo = repo.trim().to_string();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let url = format!("https://huggingface.co/api/models/{repo}/tree/main?recursive=true");
+            let res: Result<Vec<RemoteFile>, String> = (|| {
+                let resp = http().get(&url).send().map_err(|e| format!("Hugging Face injoignable : {e}"))?;
+                if !resp.status().is_success() {
+                    return Err(format!("Dépôt « {repo} » introuvable ({})", resp.status()));
+                }
+                let v: Value = resp.json().map_err(|e| e.to_string())?;
+                let mut files: Vec<RemoteFile> = v
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|f| {
+                        let name = f["path"].as_str()?.to_string();
+                        let lower = name.to_lowercase();
+                        let size = f["size"].as_u64().unwrap_or(0);
+                        let ok = lower.ends_with(".gguf")
+                            && !lower.contains("mmproj")
+                            && !lower.contains("imatrix")
+                            && size > 1_000_000_000;
+                        ok.then_some(RemoteFile { name, size })
+                    })
+                    .collect();
+                files.sort_by_key(|f| f.size);
+                Ok(files)
+            })();
+            let mut s = shared.lock().unwrap();
+            match res {
+                Ok(f) => {
+                    s.remote_files = f;
+                    s.remote_error = None;
+                }
+                Err(e) => s.remote_error = Some(e),
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    /// Télécharge et installe la dernière version Windows Vulkan de llama.cpp.
+    pub fn install_llama(&self, ctx: &eframe::egui::Context) {
+        if self.is_busy() {
+            return;
+        }
+        self.cancel.store(false, Ordering::Relaxed);
+        let shared = self.shared.clone();
+        let cancel = self.cancel.clone();
+        let ctx = ctx.clone();
+        Self::set(&shared, busy("Recherche de la dernière version de llama.cpp", 0, 0), &ctx);
+        std::thread::spawn(move || {
+            let res = (|| -> Result<String, String> {
+                let suffix = if cfg!(windows) { "bin-win-vulkan-x64.zip" } else { "bin-ubuntu-vulkan-x64.zip" };
+                let releases: Value = http()
+                    .get("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=15")
+                    .send()
+                    .and_then(|r| r.error_for_status())
+                    .map_err(|e| format!("GitHub injoignable : {e}"))?
+                    .json()
+                    .map_err(|e| e.to_string())?;
+                let (tag, url, size) = releases
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find_map(|r| {
+                        let a = r["assets"].as_array()?.iter().find(|a| {
+                            a["name"].as_str().is_some_and(|n| n.ends_with(suffix))
+                        })?;
+                        Some((
+                            r["tag_name"].as_str()?.to_string(),
+                            a["browser_download_url"].as_str()?.to_string(),
+                            a["size"].as_u64().unwrap_or(0),
+                        ))
+                    })
+                    .ok_or("Aucune version Vulkan de llama.cpp trouvée sur GitHub")?;
+
+                let tmp = data_dir().join("download");
+                fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+                let zip_path = tmp.join(format!("llama-{tag}.zip"));
+                let what = format!("Téléchargement de llama.cpp {tag}");
+                download(&url, &zip_path, &cancel, &mut |d, t| {
+                    Self::set(&shared, busy(&what, d, t.max(size)), &ctx)
+                })?;
+
+                Self::set(&shared, busy("Décompression de llama.cpp", 0, 0), &ctx);
+                let dir = llama_dir();
+                let _ = fs::remove_dir_all(&dir);
+                fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                let f = fs::File::open(&zip_path).map_err(|e| e.to_string())?;
+                let mut archive = zip::ZipArchive::new(f).map_err(|e| format!("Archive invalide : {e}"))?;
+                archive.extract(&dir).map_err(|e| format!("Décompression impossible : {e}"))?;
+                fs::write(dir.join("version.txt"), &tag).map_err(|e| e.to_string())?;
+                let _ = fs::remove_file(&zip_path);
+                if server_exe().is_none() {
+                    return Err("llama-server introuvable dans l'archive téléchargée".into());
+                }
+                Ok(tag)
+            })();
+            match res {
+                Ok(tag) => {
+                    Self::log(&shared, format!("llama.cpp {tag} installé dans {}", llama_dir().display()));
+                    Self::set(&shared, State::Idle, &ctx);
+                }
+                Err(e) => Self::set(&shared, State::Error(e), &ctx),
+            }
+        });
+    }
+
+    /// Télécharge un fichier GGUF depuis Hugging Face (reprise possible si interrompu).
+    pub fn download_model(&self, repo: &str, file: &str, ctx: &eframe::egui::Context) {
+        if self.is_busy() {
+            return;
+        }
+        self.cancel.store(false, Ordering::Relaxed);
+        let shared = self.shared.clone();
+        let cancel = self.cancel.clone();
+        let ctx = ctx.clone();
+        let repo = repo.trim().to_string();
+        let file = file.to_string();
+        std::thread::spawn(move || {
+            let res = (|| -> Result<PathBuf, String> {
+                let dir = models_dir().join(repo.replace('/', "__"));
+                let dest = dir.join(Path::new(&file).file_name().unwrap_or_default());
+                fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                let url = format!("https://huggingface.co/{repo}/resolve/main/{file}?download=true");
+                let what = format!("Téléchargement de {}", dest.file_name().unwrap_or_default().to_string_lossy());
+                download(&url, &dest, &cancel, &mut |d, t| Self::set(&shared, busy(&what, d, t), &ctx))?;
+                Ok(dest)
+            })();
+            match res {
+                Ok(p) => {
+                    Self::log(&shared, format!("Modèle téléchargé : {}", p.display()));
+                    shared.lock().unwrap().last_download = Some(p);
+                    Self::set(&shared, State::Idle, &ctx);
+                }
+                Err(e) => Self::set(&shared, State::Error(e), &ctx),
+            }
+        });
+    }
+
+    /// Lance llama-server avec le modèle choisi.
+    pub fn start(&self, model: &Path, ctx_size: u32, gpu_layers: i32, ctx: &eframe::egui::Context) {
+        if self.is_busy() {
+            return;
+        }
+        self.stop();
+        let Some(exe) = server_exe() else {
+            return Self::set(&self.shared, State::Error("llama.cpp n'est pas installé".into()), ctx);
+        };
+        if !model.is_file() {
+            return Self::set(
+                &self.shared,
+                State::Error(format!("Modèle introuvable : {}", model.display())),
+                ctx,
+            );
+        }
+        let port = free_port();
+        let mut cmd = Command::new(&exe);
+        cmd.args(["-m"])
+            .arg(model)
+            .args(["--jinja", "--host", "127.0.0.1", "--alias", MODEL_ALIAS])
+            .args(["-c", &ctx_size.to_string()])
+            .args(["-ngl", &gpu_layers.to_string()])
+            .args(["--port", &port.to_string()])
+            .current_dir(exe.parent().unwrap())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // pas de fenêtre console
+        }
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                return Self::set(&self.shared, State::Error(format!("Lancement de llama-server impossible : {e}")), ctx);
+            }
+        };
+        Self::log(&self.shared, format!("--- Démarrage : {} (port {port}, contexte {ctx_size})", model.display()));
+        for stream in [
+            child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>),
+            child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let shared = self.shared.clone();
+            std::thread::spawn(move || {
+                for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                    Self::log(&shared, line);
+                }
+            });
+        }
+        *self.child.lock().unwrap() = Some(child);
+        Self::set(&self.shared, State::Starting, ctx);
+
+        // Attente que le serveur soit prêt (chargement du modèle en VRAM).
+        let shared = self.shared.clone();
+        let child = self.child.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let client = reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(3))
+                .build()
+                .unwrap();
+            let start = Instant::now();
+            loop {
+                std::thread::sleep(Duration::from_millis(500));
+                if shared.lock().unwrap().state != State::Starting {
+                    return; // arrêté entre-temps
+                }
+                let exited = match child.lock().unwrap().as_mut() {
+                    Some(c) => c.try_wait().ok().flatten().map(|s| s.to_string()),
+                    None => return,
+                };
+                if let Some(code) = exited {
+                    let tail: Vec<String> = shared.lock().unwrap().log.iter().rev().take(6).rev().cloned().collect();
+                    Self::set(
+                        &shared,
+                        State::Error(format!("llama-server s'est arrêté ({code}).\n{}", tail.join("\n"))),
+                        &ctx,
+                    );
+                    return;
+                }
+                if let Ok(r) = client.get(format!("http://127.0.0.1:{port}/health")).send() {
+                    if r.status().is_success() {
+                        Self::log(&shared, format!("--- Prêt en {} s", start.elapsed().as_secs()));
+                        Self::set(&shared, State::Running { port }, &ctx);
+                        return;
+                    }
+                }
+                if start.elapsed() > Duration::from_secs(600) {
+                    Self::set(&shared, State::Error("Le modèle met trop de temps à charger".into()), &ctx);
+                    return;
+                }
+            }
+        });
+    }
+
+    pub fn stop(&self) {
+        if let Some(mut c) = self.child.lock().unwrap().take() {
+            let _ = c.kill();
+            let _ = c.wait();
+            Self::log(&self.shared, "--- Moteur arrêté".into());
+        }
+        let mut s = self.shared.lock().unwrap();
+        if matches!(s.state, State::Running { .. } | State::Starting) {
+            s.state = State::Idle;
+        }
+    }
+
+    pub fn clear_error(&self) {
+        let mut s = self.shared.lock().unwrap();
+        if matches!(s.state, State::Error(_)) {
+            s.state = State::Idle;
+        }
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn busy(what: &str, done: u64, total: u64) -> State {
+    State::Busy { what: what.to_string(), done, total }
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .map(|a| a.port())
+        .unwrap_or(8091)
+}
+
+/// Téléchargement avec progression et reprise (fichier .part).
+pub fn download(
+    url: &str,
+    dest: &Path,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<(), String> {
+    let part = PathBuf::from(format!("{}.part", dest.display()));
+    let existing = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    let mut req = http().get(url);
+    if existing > 0 {
+        req = req.header(reqwest::header::RANGE, format!("bytes={existing}-"));
+    }
+    let mut resp = req.send().map_err(|e| format!("Téléchargement impossible : {e}"))?;
+    let status = resp.status();
+    let append = status.as_u16() == 206;
+    if !status.is_success() {
+        return Err(format!("Téléchargement refusé ({status}) : {url}"));
+    }
+    let mut done = if append { existing } else { 0 };
+    let total = done + resp.content_length().unwrap_or(0);
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(append)
+        .truncate(!append)
+        .open(&part)
+        .map_err(|e| format!("Écriture impossible : {e}"))?;
+    let mut buf = vec![0u8; 1 << 20];
+    let mut last = Instant::now();
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Téléchargement annulé (il reprendra où il s'est arrêté).".into());
+        }
+        let n = resp.read(&mut buf).map_err(|e| format!("Connexion coupée : {e} (relance pour reprendre)"))?;
+        if n == 0 {
+            break;
+        }
+        f.write_all(&buf[..n]).map_err(|e| format!("Écriture impossible : {e}"))?;
+        done += n as u64;
+        if last.elapsed() > Duration::from_millis(150) {
+            progress(done, total);
+            last = Instant::now();
+        }
+    }
+    drop(f);
+    if total > 0 && done < total {
+        return Err("Téléchargement incomplet, relance pour reprendre.".into());
+    }
+    fs::rename(&part, dest).map_err(|e| format!("Renommage impossible : {e}"))?;
+    Ok(())
+}
+
+pub fn fmt_size(b: u64) -> String {
+    let gb = b as f64 / 1e9;
+    if gb >= 1.0 { format!("{gb:.1} Go") } else { format!("{:.0} Mo", b as f64 / 1e6) }
+}
+
+pub fn extract_zip(zip_path: &Path, dir: &Path) -> Result<(), String> {
+    let _ = fs::remove_dir_all(dir);
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let f = fs::File::open(zip_path).map_err(|e| e.to_string())?;
+    let mut archive = zip::ZipArchive::new(f).map_err(|e| format!("Archive invalide : {e}"))?;
+    archive.extract(dir).map_err(|e| format!("Décompression impossible : {e}"))
+}
