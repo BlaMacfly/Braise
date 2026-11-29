@@ -67,3 +67,8 @@ Réglages : modèle de reconnaissance (Small conseillé, Large v3 Turbo plus pr�
 - `src/web.rs` : recherche DuckDuckGo et lecture de pages (HTML → texte)
 - `src/icon.rs` + `build.rs` : icône dessinée par le code
 - `cargo test` : 9 tests (boucle agent avec faux serveur, outils, découpage vocal, nettoyage whisper, rééchantillonnage, analyse des résultats web, blocage des adresses locales, HTML → texte). `cargo test -- --ignored` lance en plus une vraie recherche web.
+
+## Licence
+
+Braise est distribué sous licence [MIT](LICENSE). Les composants téléchargés au premier lancement (llama.cpp, whisper.cpp, Piper, modèles et voix) gardent leurs propres licences.
+

@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "Braise - assistant IA 100% local (chat, code, voix, web)"
 repository = "https://github.com/BlaMacfly/Braise"
+license = "MIT"
 build = "build.rs"
 
 [dependencies]
