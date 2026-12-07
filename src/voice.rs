@@ -158,7 +158,12 @@ impl Installer {
                         .map_err(|e| format!("GitHub injoignable : {e}"))?
                         .json()
                         .map_err(|e| e.to_string())?;
-                    let url = ["whisper-blas-bin-x64.zip", "whisper-bin-x64.zip"]
+                    let wanted: &[&str] = if cfg!(windows) {
+                        &["whisper-blas-bin-x64.zip", "whisper-bin-x64.zip"]
+                    } else {
+                        &["whisper-bin-ubuntu-x64.tar.gz"]
+                    };
+                    let url = wanted
                         .iter()
                         .find_map(|wanted| {
                             releases.as_array()?.iter().find_map(|r| {
@@ -169,8 +174,8 @@ impl Installer {
                                 })
                             })
                         })
-                        .ok_or("Aucune version Windows de whisper.cpp trouvée")?;
-                    let zip = tmp.join("whisper.zip");
+                        .ok_or("Aucune version de whisper.cpp pour ce système trouvée")?;
+                    let zip = tmp.join(if url.ends_with(".tar.gz") { "whisper.tar.gz" } else { "whisper.zip" });
                     step("Téléchargement de whisper.cpp", &url, &zip)?;
                     extract_zip(&zip, &whisper_dir())?;
                     let _ = fs::remove_file(&zip);
@@ -186,16 +191,20 @@ impl Installer {
                     )?;
                 }
                 if piper_exe().is_none() {
-                    let zip = tmp.join("piper.zip");
+                    let (asset, zip) = if cfg!(windows) {
+                        ("piper_windows_amd64.zip", tmp.join("piper.zip"))
+                    } else {
+                        ("piper_linux_x86_64.tar.gz", tmp.join("piper.tar.gz"))
+                    };
                     step(
                         "Téléchargement de Piper (synthèse vocale)",
-                        "https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_windows_amd64.zip",
+                        &format!("https://github.com/rhasspy/piper/releases/download/2023.11.14-2/{asset}"),
                         &zip,
                     )?;
                     extract_zip(&zip, &piper_dir())?;
                     let _ = fs::remove_file(&zip);
                     if piper_exe().is_none() {
-                        return Err("piper.exe absent de l'archive".into());
+                        return Err("Piper absent de l'archive".into());
                     }
                 }
                 if !voice_model_path(&voice).is_file() || !voice_json_path(&voice).is_file() {
@@ -481,6 +490,7 @@ impl VoiceRuntime {
             .map_err(|e| e.to_string())?;
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8);
         let mut cmd = Command::new(&whisper_exe);
+        crate::engine::lib_env(&mut cmd, &whisper_exe);
         cmd.arg("-m")
             .arg(&stt_model)
             .args(["--host", "127.0.0.1", "--port", &port.to_string()])
@@ -855,6 +865,7 @@ fn transcribe(client: &reqwest::blocking::Client, port: u16, audio: &[f32]) -> R
 
 fn synth(piper: &PathBuf, model: &PathBuf, length_scale: &str, text: &str) -> Result<Vec<f32>, String> {
     let mut cmd = Command::new(piper);
+    crate::engine::lib_env(&mut cmd, piper);
     cmd.arg("--model")
         .arg(model)
         .args(["--output_raw", "--length_scale", length_scale])

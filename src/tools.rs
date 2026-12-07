@@ -71,7 +71,7 @@ pub fn detect_verify_cmd(dir: &Path) -> Option<String> {
         return None;
     }
     if has("go.mod") {
-        return Some("go build ./... ; if ($?) { go vet ./... }".into());
+        return Some(if cfg!(windows) { "go build ./... ; if ($?) { go vet ./... }" } else { "go build ./... && go vet ./..." }.into());
     }
     if any_ext("sln") || any_ext("csproj") {
         return Some("dotnet build --nologo -v q".into());

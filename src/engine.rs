@@ -250,7 +250,7 @@ impl Engine {
         Self::set(&shared, busy("Recherche de la dernière version de llama.cpp", 0, 0), &ctx);
         std::thread::spawn(move || {
             let res = (|| -> Result<String, String> {
-                let suffix = if cfg!(windows) { "bin-win-vulkan-x64.zip" } else { "bin-ubuntu-vulkan-x64.zip" };
+                let suffix = if cfg!(windows) { "bin-win-vulkan-x64.zip" } else { "bin-ubuntu-vulkan-x64.tar.gz" };
                 let releases: Value = http()
                     .get("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=15")
                     .send()
@@ -276,7 +276,8 @@ impl Engine {
 
                 let tmp = data_dir().join("download");
                 fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
-                let zip_path = tmp.join(format!("llama-{tag}.zip"));
+                let ext = if url.ends_with(".tar.gz") { "tar.gz" } else { "zip" };
+                let zip_path = tmp.join(format!("llama-{tag}.{ext}"));
                 let what = format!("Téléchargement de llama.cpp {tag}");
                 download(&url, &zip_path, &cancel, &mut |d, t| {
                     Self::set(&shared, busy(&what, d, t.max(size)), &ctx)
@@ -284,11 +285,7 @@ impl Engine {
 
                 Self::set(&shared, busy("Décompression de llama.cpp", 0, 0), &ctx);
                 let dir = llama_dir();
-                let _ = fs::remove_dir_all(&dir);
-                fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-                let f = fs::File::open(&zip_path).map_err(|e| e.to_string())?;
-                let mut archive = zip::ZipArchive::new(f).map_err(|e| format!("Archive invalide : {e}"))?;
-                archive.extract(&dir).map_err(|e| format!("Décompression impossible : {e}"))?;
+                extract_zip(&zip_path, &dir)?;
                 fs::write(dir.join("version.txt"), &tag).map_err(|e| e.to_string())?;
                 let _ = fs::remove_file(&zip_path);
                 if server_exe().is_none() {
@@ -365,6 +362,7 @@ impl Engine {
         }
         let port = free_port();
         let mut cmd = Command::new(&exe);
+        lib_env(&mut cmd, &exe);
         cmd.args(["-m"]).arg(model);
         if let Some(mm) = mmproj.filter(|p| p.is_file()) {
             cmd.arg("--mmproj").arg(mm); // vision : le modèle peut lire des images
@@ -566,12 +564,37 @@ pub fn fmt_size(b: u64) -> String {
     if gb >= 1.0 { format!("{gb:.1} Go") } else { format!("{:.0} Mo", b as f64 / 1e6) }
 }
 
+/// Décompresse une archive .zip (Windows) ou .tar.gz (Linux) dans `dir` (vidé avant).
 pub fn extract_zip(zip_path: &Path, dir: &Path) -> Result<(), String> {
     let _ = fs::remove_dir_all(dir);
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let f = fs::File::open(zip_path).map_err(|e| e.to_string())?;
+    let name = zip_path.to_string_lossy().to_lowercase();
+    if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(f));
+        archive.set_preserve_permissions(true); // garder les binaires exécutables
+        return archive.unpack(dir).map_err(|e| format!("Décompression impossible : {e}"));
+    }
     let mut archive = zip::ZipArchive::new(f).map_err(|e| format!("Archive invalide : {e}"))?;
     archive.extract(dir).map_err(|e| format!("Décompression impossible : {e}"))
+}
+
+/// Sous Linux, les bibliothèques (.so) livrées avec un binaire sont rangées à côté de lui.
+pub fn lib_env(cmd: &mut Command, exe: &Path) {
+    #[cfg(not(windows))]
+    if let Some(dir) = exe.parent() {
+        let mut paths = vec![dir.to_path_buf()];
+        if let Some(lib) = dir.parent().map(|p| p.join("lib")).filter(|p| p.is_dir()) {
+            paths.push(lib);
+        }
+        if let Ok(old) = std::env::var("LD_LIBRARY_PATH") {
+            paths.extend(std::env::split_paths(&old));
+        }
+        if let Ok(joined) = std::env::join_paths(paths) {
+            cmd.env("LD_LIBRARY_PATH", joined);
+        }
+    }
+    let _ = (cmd, exe);
 }
 /// Fichier de vision (mmproj) rangé à côté du modèle, s'il existe.
 pub fn find_mmproj(model: &Path) -> Option<PathBuf> {

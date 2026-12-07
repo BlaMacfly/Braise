@@ -2239,7 +2239,8 @@ impl BraiseApp {
                     }
                     let _ = std::fs::write(&p, "# Ce que Braise sait de toi\n\n");
                 }
-                let _ = std::process::Command::new("notepad.exe").arg(&p).spawn();
+                let editor = if cfg!(windows) { "notepad.exe" } else { "xdg-open" };
+                let _ = std::process::Command::new(editor).arg(&p).spawn();
             }
         });
     }

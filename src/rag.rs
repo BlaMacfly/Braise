@@ -135,6 +135,7 @@ fn ensure_server(key: &str, gpu: bool) -> Result<u16, String> {
         .map(|a| a.port())
         .map_err(|e| e.to_string())?;
     let mut cmd = Command::new(&exe);
+    crate::engine::lib_env(&mut cmd, &exe);
     cmd.arg("-m")
         .arg(&path)
         .args(["--embedding", "--host", "127.0.0.1", "--port", &port.to_string()])

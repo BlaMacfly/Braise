@@ -1,0 +1,85 @@
+# Construit Braise pour Linux et l'emballe en AppImage.
+# - À chaque release publiée : l'AppImage est ajoutée à la release.
+# - Lancement manuel : avec un tag, ajoute l'AppImage à cette release ; sans tag, simple test (artefact).
+
+name: AppImage Linux
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag de la release où ajouter l'AppImage (vide = simple test)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  appimage:
+    runs-on: ubuntu-22.04
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - name: Récupération du code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.tag || github.ref }}
+
+      - name: Dépendances système
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libssl-dev libasound2-dev libgtk-3-dev \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev file
+
+      - name: Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache de compilation
+        uses: Swatinem/rust-cache@v2
+
+      - name: Compilation
+        run: cargo build --release --locked
+
+      - name: Fabrication de l'AppImage
+        run: |
+          NAME="Braise-${TAG:-dev}-x86_64.AppImage"
+          mkdir -p AppDir/usr/bin AppDir/usr/share/applications AppDir/usr/share/icons/hicolor/256x256/apps
+          cp target/release/braise AppDir/usr/bin/braise
+          cp assets/braise.png AppDir/braise.png
+          cp assets/braise.png AppDir/usr/share/icons/hicolor/256x256/apps/braise.png
+          cat > AppDir/braise.desktop <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Braise
+          Comment=Assistant IA 100 % local
+          Exec=braise
+          Icon=braise
+          Terminal=false
+          Categories=Development;Utility;
+          EOF
+          sed -i 's/^ *//' AppDir/braise.desktop
+          cp AppDir/braise.desktop AppDir/usr/share/applications/braise.desktop
+          ln -s usr/bin/braise AppDir/AppRun
+          wget -q https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage -O appimagetool
+          chmod +x appimagetool
+          ARCH=x86_64 ./appimagetool --appimage-extract-and-run AppDir "$NAME"
+          file "$NAME"
+          ls -lh "$NAME"
+          echo "APPIMAGE_NAME=$NAME" >> "$GITHUB_ENV"
+
+      - name: Artefact (pour test)
+        uses: actions/upload-artifact@v4
+        with:
+          name: braise-appimage
+          path: ${{ env.APPIMAGE_NAME }}
+
+      - name: Ajout à la release
+        if: env.TAG != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" "$APPIMAGE_NAME" --clobber

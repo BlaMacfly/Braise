@@ -10,6 +10,12 @@ use std::sync::atomic::AtomicBool;
 pub const REPO: &str = "BlaMacfly/Braise";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Fichier de la release correspondant à ce système.
+#[cfg(windows)]
+const ASSET_SUFFIX: &str = "-windows-x64.zip";
+#[cfg(not(windows))]
+const ASSET_SUFFIX: &str = "-x86_64.AppImage";
+
 #[derive(Clone)]
 pub struct Release {
     pub version: String,
@@ -47,9 +53,9 @@ pub fn check() -> Result<Option<Release>, String> {
         .flatten()
         .find_map(|a| {
             let n = a["name"].as_str()?;
-            n.ends_with("-windows-x64.zip").then(|| a["browser_download_url"].as_str().map(String::from))?
+            n.ends_with(ASSET_SUFFIX).then(|| a["browser_download_url"].as_str().map(String::from))?
         })
-        .ok_or("La nouvelle version n'a pas de fichier Windows")?;
+        .ok_or("La nouvelle version n'a pas de fichier pour ce système")?;
     Ok(Some(Release {
         version: tag.trim_start_matches('v').to_string(),
         zip_url,
@@ -70,7 +76,22 @@ pub fn cleanup_old() {
     }
 }
 
-/// Télécharge la release et remplace l'exe en cours (Windows autorise à renommer un exe lancé).
+/// Linux : remplace le fichier AppImage en cours d'exécution (autorisé sous Linux).
+#[cfg(not(windows))]
+pub fn install(rel: &Release, cancel: &AtomicBool, progress: &mut dyn FnMut(u64, u64)) -> Result<PathBuf, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let target = std::env::var_os("APPIMAGE")
+        .map(PathBuf::from)
+        .ok_or("La mise à jour automatique ne fonctionne que depuis l'AppImage. Télécharge la nouvelle version sur GitHub.")?;
+    let tmp = target.with_extension("new");
+    download(&rel.zip_url, &tmp, cancel, progress)?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, &target).map_err(|e| format!("Remplacement impossible : {e}"))?;
+    Ok(target)
+}
+
+/// Windows : télécharge la release et remplace l'exe en cours (Windows autorise à renommer un exe lancé).
+#[cfg(windows)]
 pub fn install(rel: &Release, cancel: &AtomicBool, progress: &mut dyn FnMut(u64, u64)) -> Result<PathBuf, String> {
     let dir = data_dir().join("update");
     let _ = fs::remove_dir_all(&dir);
@@ -100,23 +121,30 @@ pub fn restart(exe: &Path) {
 
 // ------------------------------------------------------------------ installation
 
+/// Dossier d'installation : %LOCALAPPDATA%\Programs\Braise (Windows), ~/Applications (Linux).
 pub fn install_dir() -> PathBuf {
-    dirs::data_local_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("Programs")
-        .join("Braise")
+    if cfg!(windows) {
+        dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(".")).join("Programs").join("Braise")
+    } else {
+        dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join("Applications")
+    }
 }
 
 pub fn installed_exe() -> PathBuf {
-    install_dir().join("Braise.exe")
+    install_dir().join(if cfg!(windows) { "Braise.exe" } else { "Braise.AppImage" })
 }
 
+/// Raccourci du menu : menu Démarrer (Windows) ou menu des applications (Linux).
 fn start_menu_link() -> Option<PathBuf> {
-    dirs::data_dir().map(|d| d.join("Microsoft").join("Windows").join("Start Menu").join("Programs").join("Braise.lnk"))
+    if cfg!(windows) {
+        dirs::data_dir().map(|d| d.join("Microsoft").join("Windows").join("Start Menu").join("Programs").join("Braise.lnk"))
+    } else {
+        dirs::data_dir().map(|d| d.join("applications").join("braise.desktop"))
+    }
 }
 
 fn desktop_link() -> Option<PathBuf> {
-    dirs::desktop_dir().map(|d| d.join("Braise.lnk"))
+    dirs::desktop_dir().map(|d| d.join(if cfg!(windows) { "Braise.lnk" } else { "braise.desktop" }))
 }
 
 pub fn has_start_menu_link() -> bool {
@@ -124,6 +152,7 @@ pub fn has_start_menu_link() -> bool {
 }
 
 /// Crée un raccourci Windows (.lnk) via PowerShell.
+#[cfg(windows)]
 fn create_link(link: &Path, target: &Path) -> Result<(), String> {
     let q = |p: &Path| p.display().to_string().replace('\'', "''");
     let script = format!(
@@ -136,7 +165,6 @@ fn create_link(link: &Path, target: &Path) -> Result<(), String> {
     );
     let mut cmd = Command::new("powershell.exe");
     cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
-    #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
@@ -149,14 +177,59 @@ fn create_link(link: &Path, target: &Path) -> Result<(), String> {
     }
 }
 
-/// Copie Braise dans %LOCALAPPDATA%\Programs\Braise et crée les raccourcis.
+/// Crée un lanceur Linux (.desktop) avec l'icône de Braise.
+#[cfg(not(windows))]
+fn create_link(link: &Path, target: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    // icône 256 px dans le thème d'icônes de l'utilisateur
+    let icon_path = dirs::data_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("icons/hicolor/256x256/apps/braise.png");
+    if let Some(d) = icon_path.parent() {
+        fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+    let rgba = crate::icon::render(256);
+    let mut png_bytes = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut png_bytes, 256, 256);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut w = enc.write_header().map_err(|e| e.to_string())?;
+        w.write_image_data(&rgba).map_err(|e| e.to_string())?;
+    }
+    fs::write(&icon_path, png_bytes).map_err(|e| e.to_string())?;
+    let entry = format!(
+        "[Desktop Entry]\nType=Application\nName=Braise\nComment=Assistant IA 100 % local\n\
+         Exec=\"{}\"\nIcon={}\nTerminal=false\nCategories=Development;Utility;\n",
+        target.display(),
+        icon_path.display()
+    );
+    if let Some(d) = link.parent() {
+        fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+    fs::write(link, entry).map_err(|e| format!("Création du lanceur impossible : {e}"))?;
+    let _ = fs::set_permissions(link, fs::Permissions::from_mode(0o755));
+    Ok(())
+}
+
+/// Copie Braise dans le dossier d'installation et crée les raccourcis.
 pub fn install_on_pc(desktop: bool) -> Result<PathBuf, String> {
-    let current = std::env::current_exe().map_err(|e| e.to_string())?;
+    // Sous Linux, on copie le fichier AppImage lui-même (et non le binaire monté temporairement)
+    let current = std::env::var_os("APPIMAGE")
+        .map(PathBuf::from)
+        .filter(|_| !cfg!(windows))
+        .map(Ok)
+        .unwrap_or_else(|| std::env::current_exe().map_err(|e| e.to_string()))?;
     let target = installed_exe();
     let same = current.canonicalize().ok() == target.canonicalize().ok();
     if !same {
         fs::create_dir_all(install_dir()).map_err(|e| e.to_string())?;
         fs::copy(&current, &target).map_err(|e| format!("Copie impossible (Braise installé est-il ouvert ?) : {e}"))?;
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o755));
+        }
     }
     if let Some(l) = start_menu_link() {
         create_link(&l, &target)?;
