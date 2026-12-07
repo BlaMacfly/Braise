@@ -14,6 +14,14 @@ Assistant IA **100 % local**, écrit en Rust (egui). Il fait tourner le modèle 
 - **Annuler les modifications** : après une réponse qui a modifié des fichiers, un encadré « ✏ fichiers modifiés » propose *↶ Annuler ces modifications*. Les fichiers reviennent exactement à leur état d'avant, et les fichiers créés sont supprimés. Les effets des commandes lancées ne sont pas annulés.
 - **Mémoire personnelle** : dis « retiens que… » et Braise s'en souvient dans toutes les conversations. Les faits sont rangés dans `%APPDATA%\Braise\memoire.md`, modifiable depuis les réglages.
 - **Recherche par le sens** (onglet Codage) : Braise retrouve le code pertinent même sans connaître les noms exacts (« où sont validées les sessions ? »). Il utilise un petit modèle d'embeddings local (Nomic, 139 Mo, ou Qwen3, 610 Mo) et un index du projet mis à jour automatiquement.
+- **Mode Plan pour les grosses tâches** (bouton 🗺 Plan, onglet Codage) :
+  1. Décris la tâche : Braise explore le projet **sans rien modifier** et propose un plan de 2 à 8 étapes, affiché au-dessus de la zone de saisie (enregistré aussi dans `.braise/plan.md`).
+  2. Corrige-le en discutant si besoin, puis clique sur **▶ Exécuter le plan**.
+  3. Chaque étape tourne dans une **session neuve, au contexte vide**, avec seulement le plan, `BRAISE.md` et les comptes rendus des étapes précédentes. La mémoire ne déborde plus, même sur une longue tâche.
+  4. À la fin, la conversation principale reçoit seulement le bilan. Si une étape échoue, le plan s'arrête ; tu corriges, puis **▶ Reprendre** saute les étapes déjà faites.
+- **Vérification automatique** : après chaque modification de code, Braise lance la compilation (`cargo check`, `tsc`, `go build`, `dotnet build`… détectée automatiquement, ou ta propre commande dans les réglages). En cas d'erreur, il renvoie l'erreur exacte au modèle pour qu'il corrige, jusqu'à 3 fois.
+- **Liste de tâches** : sur un travail en plusieurs parties, le modèle tient une liste (⬜ / ⏳ / ✅) affichée au-dessus de la zone de saisie.
+- **Température basse pour le code** (0,3 par défaut, réglable) : un code plus prévisible et moins d'inventions.
 - **Économiser la mémoire du modèle** :
   - `/init` (onglet Codage) : Braise explore ton projet une fois et écrit `BRAISE.md` (structure, commandes, conventions). Ce résumé est relu à chaque conversation, ce qui évite de réexplorer le projet.
   - `/compact` : résume la conversation à la demande, par exemple quand tu changes de sujet.
@@ -93,7 +101,7 @@ Réglages : modèle de reconnaissance (Small conseillé, Large v3 Turbo plus pr�
 - `src/rag.rs` : recherche sémantique (embeddings locaux, index du projet)
 - `src/update.rs` : mises à jour GitHub et installation (raccourcis)
 - `src/icon.rs` + `build.rs` : icône dessinée par le code
-- `cargo test` : 25 tests (boucle agent, compaction, sauvegarde, annulation des modifications, outils, voix, web, recherche sémantique, versions…). `cargo test -- --ignored` lance en plus une vraie recherche web.
+- `cargo test` : 29 tests (boucle agent, mode Plan et sous-sessions, vérification automatique, compaction, sauvegarde, annulation, outils, voix, web, recherche sémantique…). `cargo test -- --ignored` lance en plus une vraie recherche web.
 
 ## Licence
 

@@ -47,6 +47,44 @@ pub fn definitions(files: bool, web: bool, rag: bool) -> Value {
     Value::Array(all)
 }
 
+// ------------------------------------------------------------------ vérification
+
+/// Devine la commande qui vérifie que le projet compile (lancée après chaque modification).
+pub fn detect_verify_cmd(dir: &Path) -> Option<String> {
+    let has = |f: &str| dir.join(f).exists();
+    let any_ext = |ext: &str| {
+        fs::read_dir(dir)
+            .map(|rd| rd.flatten().any(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case(ext))))
+            .unwrap_or(false)
+    };
+    if has("Cargo.toml") {
+        return Some("cargo check --quiet --message-format short".into());
+    }
+    if has("package.json") {
+        if has("tsconfig.json") {
+            return Some("npx --no-install tsc --noEmit".into());
+        }
+        let pkg = fs::read_to_string(dir.join("package.json")).unwrap_or_default();
+        if pkg.contains("\"build\"") {
+            return Some("npm run build --silent".into());
+        }
+        return None;
+    }
+    if has("go.mod") {
+        return Some("go build ./... ; if ($?) { go vet ./... }".into());
+    }
+    if any_ext("sln") || any_ext("csproj") {
+        return Some("dotnet build --nologo -v q".into());
+    }
+    if has("pyproject.toml") || has("setup.py") || has("requirements.txt") || any_ext("py") {
+        return Some("python -m compileall -q .".into());
+    }
+    if has("CMakeLists.txt") && dir.join("build").is_dir() {
+        return Some("cmake --build build".into());
+    }
+    None
+}
+
 // ------------------------------------------------------------------ mémoire personnelle
 
 pub fn memory_path() -> PathBuf {
@@ -219,6 +257,10 @@ pub fn summary(name: &str, args: &Value) -> String {
         "web_search" => format!("Recherche web  «{}»", s(args, "query")),
         "fetch_url" => format!("Lire la page  {}", truncate_chars(s(args, "url"), 100)),
         "remember" => format!("Mémoriser  «{}»", truncate_chars(s(args, "fact"), 100)),
+        "verify" => format!("Vérification automatique  {}", truncate_chars(s(args, "command"), 100)),
+        "todo_write" => "Mise à jour de la liste de tâches".into(),
+        "plan_write" => "Plan enregistré".into(),
+        "step_done" => "Étape terminée".into(),
         "semantic_search" => format!("Recherche par le sens  «{}»", s(args, "query")),
         "run_command" => {
             let c = s(args, "command").lines().next().unwrap_or("");
@@ -639,6 +681,16 @@ mod tests {
         let out = execute("read_file", &json!({"path": "gros.txt"}), &dir, &AtomicBool::new(false), 1).unwrap();
         assert!(out.contains("  400\t") && !out.contains("  401\t"), "400 lignes par défaut");
         assert!(out.contains("offset=401"));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn detects_verify_command() {
+        let dir = std::env::temp_dir().join(format!("braise_detect_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(detect_verify_cmd(&dir), None);
+        fs::write(dir.join("Cargo.toml"), "[package]").unwrap();
+        assert!(detect_verify_cmd(&dir).unwrap().starts_with("cargo check"));
         fs::remove_dir_all(&dir).ok();
     }
 }

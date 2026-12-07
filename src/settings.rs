@@ -40,6 +40,12 @@ pub struct Settings {
     pub update_check: bool,
     /// Cache KV compressé (q8_0 + flash attention) : ~2x plus de contexte pour la même VRAM
     pub kv_quant: bool,
+    /// Vérification automatique (compilation / tests) après chaque modification de code
+    pub verify_enabled: bool,
+    /// Commande de vérification par dossier de projet (vide = détection automatique)
+    pub verify_cmds: std::collections::HashMap<String, String>,
+    /// Température dans l'onglet Codage (plus basse = moins d'inventions)
+    pub code_temperature: f32,
 }
 
 impl Default for Settings {
@@ -75,6 +81,9 @@ impl Default for Settings {
             rag_gpu: false,
             update_check: true,
             kv_quant: true,
+            verify_enabled: true,
+            verify_cmds: Default::default(),
+            code_temperature: 0.3,
         }
     }
 }

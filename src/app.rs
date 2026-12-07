@@ -1,6 +1,6 @@
 //! Interface graphique de Braise.
 
-use crate::agent::{self, AgentEvent, AgentJob, Decision};
+use crate::agent::{self, AgentEvent, AgentJob, Decision, Mode, PlanStep, StepStatus, TodoItem};
 use crate::engine::{self, Engine, State as EngineState};
 use crate::llm::{ChatMessage, Client};
 use crate::settings::Settings;
@@ -144,6 +144,15 @@ struct ConvState {
     created: u64,
     ctx_used: Option<u64>,
     tps: Option<f64>,
+    plan: Option<PlanState>,
+    todos: Vec<TodoItem>,
+}
+
+/// Plan proposé par le modèle (mode Plan) et son avancement.
+#[derive(Default, Clone, Serialize, Deserialize)]
+struct PlanState {
+    goal: String,
+    steps: Vec<PlanStep>,
 }
 
 /// Format du fichier de sauvegarde d'une conversation.
@@ -158,6 +167,8 @@ struct SavedConv {
     working_dir: String,
     #[serde(default)]
     ctx_used: Option<u64>,
+    #[serde(default)]
+    plan: Option<PlanState>,
     history: Vec<ChatMessage>,
     entries: Vec<Entry>,
 }
@@ -224,6 +235,8 @@ pub struct BraiseApp {
     update_job: Option<Arc<std::sync::Mutex<(u64, u64, Option<Result<PathBuf, String>>)>>>,
     install_msg: Option<Result<String, String>>,
     desktop_link: bool,
+    /// Mode Plan : la prochaine demande produit un plan au lieu d'agir
+    plan_mode: bool,
 }
 
 impl BraiseApp {
@@ -307,6 +320,7 @@ impl BraiseApp {
             update_job: None,
             install_msg: None,
             desktop_link: true,
+            plan_mode: false,
         };
         update::cleanup_old();
         rag::configure(&app.settings.rag_model, app.settings.rag_gpu);
@@ -450,21 +464,78 @@ impl BraiseApp {
     }
 
     fn client(&self) -> Client {
+        // Température plus basse pour le code : moins d'inventions
+        let temp = if self.tab == Tab::Code { self.settings.code_temperature } else { self.settings.temperature };
         if self.settings.integrated {
-            Client::new(
-                &self.engine.base_url().unwrap_or_default(),
-                engine::MODEL_ALIAS,
-                "",
-                self.settings.temperature,
-            )
+            Client::new(&self.engine.base_url().unwrap_or_default(), engine::MODEL_ALIAS, "", temp)
         } else {
-            Client::new(
-                &self.settings.base_url,
-                &self.settings.model,
-                &self.settings.api_key,
-                self.settings.temperature,
-            )
+            Client::new(&self.settings.base_url, &self.settings.model, &self.settings.api_key, temp)
         }
+    }
+
+    /// Commande de vérification du projet (réglage du dossier, sinon détection automatique).
+    fn verify_cmd(&self) -> Option<String> {
+        if !self.settings.verify_enabled {
+            return None;
+        }
+        let dir = self.settings.working_dir.trim().to_string();
+        self.settings
+            .verify_cmds
+            .get(&dir)
+            .filter(|c| !c.trim().is_empty())
+            .cloned()
+            .or_else(|| tools::detect_verify_cmd(&self.cwd()))
+    }
+
+    /// Lance l'exécution du plan validé : une sous-session au contexte neuf par étape.
+    fn execute_plan(&mut self, ctx: &egui::Context) {
+        if self.running() {
+            return;
+        }
+        let Some(plan) = self.cur.plan.clone().filter(|p| !p.steps.is_empty()) else { return };
+        if self.settings.integrated && self.engine.base_url().is_none() {
+            self.entries.push(Entry::Error("Le moteur local n'est pas démarré.".into()));
+            return;
+        }
+        let cwd = self.cwd();
+        if !cwd.is_dir() {
+            self.entries.push(Entry::Error("Le dossier de travail n'existe pas.".into()));
+            return;
+        }
+        let web = self.settings.web_access;
+        let sys = agent::system_prompt(&cwd, web);
+        match self.history.first_mut() {
+            Some(ChatMessage::System(s)) => *s = sys,
+            _ => self.history.insert(0, ChatMessage::System(sys)),
+        }
+        let todo = plan.steps.iter().filter(|s| s.status != StepStatus::Done).count();
+        self.entries.push(Entry::Info(format!(
+            "Exécution du plan : {todo} étape(s), chacune dans une session neuve (contexte vide). \
+             La vérification automatique tourne après chaque modification{}.",
+            match self.verify_cmd() {
+                Some(c) => format!(" ({c})"),
+                None => " (aucune commande de vérification pour ce projet)".into(),
+            }
+        )));
+        self.stop.store(false, Ordering::Relaxed);
+        self.turn = store::now() * 1000 + (self.turn % 1000) + 1;
+        let job = AgentJob {
+            client: self.client(),
+            history: self.history.clone(),
+            cwd,
+            max_steps: self.settings.max_steps.max(1),
+            stop: self.stop.clone(),
+            auto_approve: self.auto_approve.clone(),
+            tools: true,
+            web,
+            ctx_tokens: self.settings.ctx_size as u64,
+            turn: self.turn,
+            rag: self.settings.rag_enabled && rag::installed(&self.settings.rag_model),
+            compact_only: false,
+            mode: Mode::Execute { goal: plan.goal.clone(), steps: plan.steps.clone() },
+            verify: self.verify_cmd(),
+        };
+        self.rx = Some(agent::spawn(job, ctx.clone()));
     }
 
     fn model_label(&self) -> String {
@@ -515,6 +586,7 @@ impl BraiseApp {
             updated: now,
             working_dir: if self.tab == Tab::Code { self.settings.working_dir.clone() } else { String::new() },
             ctx_used: self.cur.ctx_used,
+            plan: self.cur.plan.clone(),
             history: self.history.clone(),
             entries: std::mem::take(&mut self.entries),
         };
@@ -552,6 +624,8 @@ impl BraiseApp {
             created: saved.created,
             ctx_used: saved.ctx_used,
             tps: None,
+            plan: saved.plan,
+            todos: Vec::new(),
         };
         self.focus_input = true;
     }
@@ -827,6 +901,18 @@ impl BraiseApp {
         self.stop.store(false, Ordering::Relaxed);
         self.turn = store::now() * 1000 + (self.turn % 1000) + 1; // identifiant unique du tour
         let rag = coding && self.settings.rag_enabled && rag::installed(&self.settings.rag_model);
+        // Mode Plan : on garde l'objectif d'un plan pas encore commencé, sinon on en démarre un nouveau
+        let planning = coding && self.plan_mode;
+        if planning {
+            let keep = self
+                .cur
+                .plan
+                .as_ref()
+                .is_some_and(|p| !p.goal.is_empty() && p.steps.iter().all(|s| s.status == StepStatus::Todo));
+            if !keep {
+                self.cur.plan = Some(PlanState { goal: text.clone(), steps: Vec::new() });
+            }
+        }
         let job = AgentJob {
             client: self.client(),
             history: self.history.clone(),
@@ -840,6 +926,8 @@ impl BraiseApp {
             turn: self.turn,
             rag,
             compact_only: false,
+            mode: if planning { Mode::Plan } else { Mode::Normal },
+            verify: if coding { self.verify_cmd() } else { None },
         };
         self.rx = Some(agent::spawn(job, ctx.clone()));
     }
@@ -873,6 +961,8 @@ impl BraiseApp {
             turn: self.turn,
             rag: false,
             compact_only: true,
+            mode: Mode::Normal,
+            verify: None,
         };
         self.rx = Some(agent::spawn(job, ctx.clone()));
     }
@@ -1002,6 +1092,35 @@ impl BraiseApp {
                     AgentEvent::Compacted(msg) => {
                         self.cur.ctx_used = None;
                         self.entries.push(Entry::Info(msg));
+                    }
+                    AgentEvent::Todos(items) => self.cur.todos = items,
+                    AgentEvent::PlanReady(steps) => match &mut self.cur.plan {
+                        Some(p) => p.steps = steps,
+                        None => self.cur.plan = Some(PlanState { goal: String::new(), steps }),
+                    },
+                    AgentEvent::StepStart { index, total, title } => {
+                        self.cur.todos.clear(); // chaque étape a sa propre liste
+                        self.cur.ctx_used = None;
+                        if let Some(s) = self.cur.plan.as_mut().and_then(|p| p.steps.get_mut(index)) {
+                            s.status = StepStatus::Doing;
+                        }
+                        self.entries.push(Entry::Info(format!(
+                            "▶ Étape {}/{} : {title}   (nouvelle session, contexte vide)",
+                            index + 1,
+                            total
+                        )));
+                    }
+                    AgentEvent::StepDone { index, status, summary } => {
+                        if let Some(s) = self.cur.plan.as_mut().and_then(|p| p.steps.get_mut(index)) {
+                            s.status = status;
+                            s.summary = summary.clone();
+                        }
+                        let line = format!("Étape {} : {}", index + 1, if summary.is_empty() { "terminée".into() } else { summary });
+                        self.entries.push(if status == StepStatus::Failed {
+                            Entry::Error(format!("{line}\n(étape non terminée)"))
+                        } else {
+                            Entry::Info(line)
+                        });
                     }
                     AgentEvent::Finished { history } => {
                         self.history = history;
@@ -1391,6 +1510,102 @@ impl BraiseApp {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
     }
 
+    /// Carte du plan (étapes et avancement) ou, à défaut, liste de tâches du modèle.
+    fn plan_card(&mut self, ui: &mut egui::Ui, running: bool) {
+        let icon = |st: StepStatus| match st {
+            StepStatus::Todo => "⬜",
+            StepStatus::Doing => "⏳",
+            StepStatus::Done => "✅",
+            StepStatus::Failed => "❌",
+        };
+        let mut execute = false;
+        let mut close = false;
+        if let Some(plan) = self.cur.plan.as_ref().filter(|p| !p.steps.is_empty()) {
+            let done = plan.steps.iter().filter(|s| s.status == StepStatus::Done).count();
+            let total = plan.steps.len();
+            egui::Frame::new()
+                .fill(Color32::from_rgb(30, 28, 36))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(80, 64, 110)))
+                .corner_radius(8.0)
+                .inner_margin(8.0)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("🗺 Plan · {done}/{total} étapes")).strong().color(Color32::from_rgb(190, 170, 255)));
+                        if !plan.goal.is_empty() {
+                            let g: String = plan.goal.chars().take(80).collect();
+                            ui.label(RichText::new(g).color(WEAK).small()).on_hover_text(&plan.goal);
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("×").on_hover_text("Fermer le plan").clicked() {
+                                close = true;
+                            }
+                            if done < total
+                                && ui
+                                    .add_enabled(
+                                        !running,
+                                        egui::Button::new(RichText::new(if done == 0 { "▶ Exécuter le plan" } else { "▶ Reprendre" }).strong())
+                                            .fill(Color32::from_rgb(80, 60, 130)),
+                                    )
+                                    .on_hover_text("Chaque étape est faite dans une session neuve (contexte vide), avec vérification automatique.")
+                                    .clicked()
+                            {
+                                execute = true;
+                            }
+                        });
+                    });
+                    ScrollArea::vertical().id_salt("plan_steps").max_height(150.0).show(ui, |ui| {
+                        for (i, s) in plan.steps.iter().enumerate() {
+                            let r = ui.horizontal(|ui| {
+                                ui.label(icon(s.status));
+                                let txt = RichText::new(format!("{}. {}", i + 1, s.title));
+                                ui.label(if s.status == StepStatus::Doing { txt.strong().color(RUN) } else { txt });
+                            });
+                            let mut tip = s.details.clone();
+                            if !s.summary.is_empty() {
+                                tip.push_str(&format!("\n\nFait : {}", s.summary));
+                            }
+                            r.response.on_hover_text(tip);
+                        }
+                    });
+                });
+            ui.add_space(4.0);
+        } else if !self.cur.todos.is_empty() {
+            let done = self.cur.todos.iter().filter(|t| t.status == "done").count();
+            egui::Frame::new()
+                .fill(Color32::from_rgb(26, 30, 30))
+                .corner_radius(8.0)
+                .inner_margin(8.0)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new(format!("Tâches · {done}/{}", self.cur.todos.len())).strong().color(OK));
+                    ScrollArea::vertical().id_salt("todos").max_height(110.0).show(ui, |ui| {
+                        for t in &self.cur.todos {
+                            let (ic, col) = match t.status.as_str() {
+                                "done" => ("✅", WEAK),
+                                "in_progress" => ("⏳", RUN),
+                                _ => ("⬜", TEXT),
+                            };
+                            ui.horizontal(|ui| {
+                                ui.label(ic);
+                                ui.label(RichText::new(&t.text).color(col));
+                            });
+                        }
+                    });
+                });
+            ui.add_space(4.0);
+        }
+        if execute {
+            let ctx = ui.ctx().clone();
+            self.plan_mode = false;
+            self.execute_plan(&ctx);
+        }
+        if close && !running {
+            self.cur.plan = None;
+            self.save_current();
+        }
+    }
+
     fn bottom_bar(&mut self, ui: &mut egui::Ui) {
         ui.add_space(6.0);
         if let Some(p) = &self.pending {
@@ -1466,6 +1681,9 @@ impl BraiseApp {
             }
         }
 
+        // Plan (mode Plan) ou liste de tâches du modèle
+        self.plan_card(ui, running);
+
         // Pièces jointes en attente
         if !self.attachments.is_empty() {
             let mut remove = None;
@@ -1499,7 +1717,11 @@ impl BraiseApp {
                 [w, 72.0],
                 TextEdit::multiline(&mut self.input)
                     .id(self.input_id)
-                    .hint_text("Demande quelque chose à Braise…  (Entrée : envoyer · Maj+Entrée : nouvelle ligne)")
+                    .hint_text(if self.plan_mode && self.tab == Tab::Code {
+                        "🗺 Décris la tâche : Braise va explorer et proposer un plan, sans rien modifier…"
+                    } else {
+                        "Demande quelque chose à Braise…  (Entrée : envoyer · Maj+Entrée : nouvelle ligne)"
+                    })
                     .desired_rows(3),
             );
             if self.focus_input {
@@ -1555,6 +1777,13 @@ impl BraiseApp {
                 .clicked()
             {
                 paste_btn = true;
+            }
+            if self.tab == Tab::Code {
+                ui.toggle_value(&mut self.plan_mode, "🗺 Plan").on_hover_text(
+                    "Mode Plan, pour les grosses tâches : Braise explore et propose un plan sans rien modifier.\n\
+                     Tu le valides, puis chaque étape est exécutée dans une session neuve (contexte vide),\n\
+                     avec vérification automatique de la compilation. La mémoire ne déborde plus.",
+                );
             }
             ui.separator();
             if ui
@@ -1663,6 +1892,8 @@ impl BraiseApp {
                     ui.separator();
                     self.voice_section(ui, ctx);
                     ui.separator();
+                    self.coding_section(ui);
+                    ui.separator();
                     self.rag_section(ui, ctx);
                     ui.separator();
                     self.memory_section(ui);
@@ -1716,6 +1947,45 @@ impl BraiseApp {
             self.settings.save();
         }
         self.show_settings = open;
+    }
+
+    fn coding_section(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Codage : qualité du code").strong().color(ACCENT));
+        ui.checkbox(
+            &mut self.settings.verify_enabled,
+            "Vérification automatique : après chaque modification, Braise compile / vérifie et fait corriger les erreurs",
+        );
+        let dir = self.settings.working_dir.trim().to_string();
+        let detected = tools::detect_verify_cmd(&self.cwd());
+        egui::Grid::new("coding_grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+            ui.label("Commande pour ce projet");
+            let mut cmd = self.settings.verify_cmds.get(&dir).cloned().unwrap_or_default();
+            let hint = match &detected {
+                Some(d) => format!("auto : {d}"),
+                None => "aucune détectée (ex. : cargo test, npm test…)".into(),
+            };
+            if ui
+                .add(TextEdit::singleline(&mut cmd).hint_text(hint).desired_width(340.0))
+                .on_hover_text(format!("Dossier : {dir}\nLaisse vide pour la détection automatique."))
+                .changed()
+            {
+                if cmd.trim().is_empty() {
+                    self.settings.verify_cmds.remove(&dir);
+                } else {
+                    self.settings.verify_cmds.insert(dir.clone(), cmd);
+                }
+            }
+            ui.end_row();
+            ui.label("Température (code)");
+            ui.add(egui::Slider::new(&mut self.settings.code_temperature, 0.0..=1.0))
+                .on_hover_text("Plus bas = code plus prévisible, moins d'inventions. 0,2 à 0,3 conseillé.");
+            ui.end_row();
+        });
+        ui.label(
+            RichText::new("Astuce : pour une grosse tâche, active « 🗺 Plan » sous la zone de saisie. Chaque étape tourne alors dans une session neuve.")
+                .color(WEAK)
+                .small(),
+        );
     }
 
     fn rag_section(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -2635,6 +2905,7 @@ mod tests {
             updated: 2,
             working_dir: "C:\\proj".into(),
             ctx_used: Some(1234),
+            plan: None,
             history: vec![
                 ChatMessage::System("sys".into()),
                 ChatMessage::User("salut".into()),

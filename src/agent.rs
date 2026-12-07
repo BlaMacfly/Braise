@@ -3,6 +3,7 @@
 
 use crate::llm::{ChatMessage, Client, StreamEvent, estimate_tokens};
 use crate::tools;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -27,6 +28,13 @@ pub enum AgentEvent {
     Usage { context_tokens: u64, tokens_per_sec: Option<f64> },
     /// La conversation a été raccourcie pour tenir dans le contexte
     Compacted(String),
+    /// Liste de tâches mise à jour par le modèle (todo_write)
+    Todos(Vec<TodoItem>),
+    /// Plan proposé ou mis à jour
+    PlanReady(Vec<PlanStep>),
+    /// Début / fin d'une étape du plan (sous-session)
+    StepStart { index: usize, total: usize, title: String },
+    StepDone { index: usize, status: StepStatus, summary: String },
     Finished { history: Vec<ChatMessage> },
 }
 
@@ -57,6 +65,10 @@ pub struct AgentJob {
     pub rag: bool,
     /// Commande /compact : résumer la conversation sans appeler d'outil ni répondre
     pub compact_only: bool,
+    /// Normal, plan, ou exécution du plan en sous-sessions
+    pub mode: Mode,
+    /// Commande de vérification (compilation / tests) lancée après chaque modification
+    pub verify: Option<String>,
 }
 
 /// Garde la conversation sous la limite du contexte :
@@ -257,6 +269,7 @@ pub fn system_prompt(cwd: &Path, web: bool) -> String {
          - After changing code, build or run the tests with run_command when that is possible, and fix what fails.\n\
          - Keep explanations short and concrete. Show code in fenced blocks with a language tag.\n\
          - If the user refuses a tool call, do not retry it: ask what they want instead.\n\
+         - For work with several parts, keep a checklist with todo_write and update it as you progress.\n\
          - Answer in the same language as the user (often French).",
         cwd.display(),
         today()
@@ -282,6 +295,140 @@ pub fn spawn(job: AgentJob, ctx: eframe::egui::Context) -> Receiver<AgentEvent> 
     rx
 }
 
+// ------------------------------------------------------------------ plan, étapes, tâches
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum StepStatus {
+    #[default]
+    Todo,
+    Doing,
+    Done,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlanStep {
+    pub title: String,
+    #[serde(default)]
+    pub details: String,
+    #[serde(default)]
+    pub status: StepStatus,
+    #[serde(default)]
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TodoItem {
+    pub text: String,
+    /// pending | in_progress | done
+    pub status: String,
+}
+
+/// Ce que doit faire l'agent pour cette demande.
+pub enum Mode {
+    Normal,
+    /// Explorer puis proposer un plan (aucune modification)
+    Plan,
+    /// Exécuter le plan validé, une étape = une sous-session au contexte neuf
+    Execute { goal: String, steps: Vec<PlanStep> },
+}
+
+const PLAN_RULES: &str = "\n\n# PLANNING MODE\n\
+The user wants a plan before any change. Do NOT modify files or run commands. Explore only what you need \
+(BRAISE.md, relevant files with read_file / search / semantic_search), then call plan_write ONCE with 2 to 8 \
+ordered steps. Each step must be small enough to be done in one short session by a developer who only sees the \
+plan, BRAISE.md and the files named in the step. For each step give a short title and precise details: what to \
+change, in which files and functions, and how to check it is done. Then reply with a 2-3 line summary and ask the \
+user to validate the plan (button « Exécuter le plan ») or to tell you what to change.";
+
+fn plan_write_def() -> Value {
+    json!({"type": "function", "function": {"name": "plan_write",
+        "description": "Save the plan (planning mode only). Replaces any previous plan.",
+        "parameters": {"type": "object", "properties": {
+            "steps": {"type": "array", "items": {"type": "object", "properties": {
+                "title": {"type": "string", "description": "Short title of the step"},
+                "details": {"type": "string", "description": "What to do, in which files/functions, how to check it"}
+            }, "required": ["title", "details"]}}
+        }, "required": ["steps"]}}})
+}
+
+fn todo_write_def() -> Value {
+    json!({"type": "function", "function": {"name": "todo_write",
+        "description": "Keep a short checklist for multi-part work, shown to the user. Send the WHOLE list each time; mark the item you work on as in_progress and finished ones as done.",
+        "parameters": {"type": "object", "properties": {
+            "items": {"type": "array", "items": {"type": "object", "properties": {
+                "text": {"type": "string"},
+                "status": {"type": "string", "enum": ["pending", "in_progress", "done"]}
+            }, "required": ["text", "status"]}}
+        }, "required": ["items"]}}})
+}
+
+fn step_done_def() -> Value {
+    json!({"type": "function", "function": {"name": "step_done",
+        "description": "Call when YOUR step is finished and checked. The summary is passed to the next steps.",
+        "parameters": {"type": "object", "properties": {
+            "summary": {"type": "string", "description": "2 to 5 lines: files changed, what was done, notes for the next steps"}
+        }, "required": ["summary"]}}})
+}
+
+fn plan_markdown(goal: &str, steps: &[PlanStep]) -> String {
+    let mut s = format!("# Plan : {goal}\n\n");
+    for (i, st) in steps.iter().enumerate() {
+        let mark = match st.status {
+            StepStatus::Todo => "[ ]",
+            StepStatus::Doing => "[~]",
+            StepStatus::Done => "[x]",
+            StepStatus::Failed => "[!]",
+        };
+        s.push_str(&format!("- {mark} {}. {}\n", i + 1, st.title));
+        if !st.summary.is_empty() {
+            s.push_str(&format!("  - Fait : {}\n", st.summary.replace('\n', " ")));
+        }
+    }
+    s.push_str("\n## Détails des étapes\n");
+    for (i, st) in steps.iter().enumerate() {
+        s.push_str(&format!("\n### {}. {}\n{}\n", i + 1, st.title, st.details));
+    }
+    s
+}
+
+fn save_plan(cwd: &Path, goal: &str, steps: &[PlanStep]) {
+    let dir = cwd.join(".braise");
+    if std::fs::create_dir_all(&dir).is_ok() {
+        let _ = std::fs::write(dir.join("plan.md"), plan_markdown(goal, steps));
+    }
+}
+
+fn step_prompt(goal: &str, steps: &[PlanStep], i: usize) -> String {
+    let mut done = String::new();
+    for (k, s) in steps.iter().enumerate().take(i) {
+        if s.status == StepStatus::Done {
+            done.push_str(&format!("- Étape {} ({}) : {}\n", k + 1, s.title, s.summary));
+        }
+    }
+    if done.is_empty() {
+        done = "(rien encore, tu commences)\n".into();
+    }
+    let overview: String = steps
+        .iter()
+        .enumerate()
+        .map(|(k, s)| format!("{}. {}{}\n", k + 1, s.title, if k == i { "   ← TON ÉTAPE" } else { "" }))
+        .collect();
+    format!(
+        "Tu exécutes l'étape {}/{} d'un plan, dans une session neuve.\n\n\
+         # Objectif global\n{goal}\n\n# Plan\n{overview}\n# Déjà fait\n{done}\n\
+         # Ton étape : {}\n{}\n\n\
+         Fais UNIQUEMENT cette étape. Lis les fichiers nécessaires avant de les modifier. \
+         Quand c'est terminé (et que ça compile si c'est du code), appelle step_done avec un compte rendu de 2 à 5 lignes.",
+        i + 1,
+        steps.len(),
+        steps[i].title,
+        steps[i].details
+    )
+}
+
+// ------------------------------------------------------------------ exécution
+
 fn run(mut job: AgentJob, emit: &dyn Fn(AgentEvent)) {
     if job.compact_only {
         if !compact(&mut job, None, emit, true) {
@@ -290,19 +437,158 @@ fn run(mut job: AgentJob, emit: &dyn Fn(AgentEvent)) {
         emit(AgentEvent::Finished { history: job.history });
         return;
     }
-    let defs = tools::definitions(job.tools, job.web, job.rag);
+    match std::mem::replace(&mut job.mode, Mode::Normal) {
+        Mode::Normal => {
+            let mut defs = tools::definitions(job.tools, job.web, job.rag);
+            if job.tools {
+                push_def(&mut defs, todo_write_def());
+            }
+            agent_loop(&mut job, &defs, emit, false);
+        }
+        Mode::Plan => {
+            // outils en lecture seule + plan_write
+            let mut defs = tools::definitions(job.tools, job.web, job.rag);
+            if let Value::Array(a) = &mut defs {
+                a.retain(|t| {
+                    !matches!(
+                        t["function"]["name"].as_str(),
+                        Some("write_file" | "edit_file" | "run_command" | "remember")
+                    )
+                });
+            }
+            push_def(&mut defs, plan_write_def());
+            let original = match job.history.first_mut() {
+                Some(ChatMessage::System(s)) => {
+                    let o = s.clone();
+                    s.push_str(PLAN_RULES);
+                    Some(o)
+                }
+                _ => None,
+            };
+            agent_loop(&mut job, &defs, emit, false);
+            if let (Some(o), Some(ChatMessage::System(s))) = (original, job.history.first_mut()) {
+                *s = o;
+            }
+        }
+        Mode::Execute { goal, steps } => run_plan(&mut job, goal, steps, emit),
+    }
+    emit(AgentEvent::Finished { history: job.history });
+}
+
+fn push_def(defs: &mut Value, d: Value) {
+    if let Value::Array(a) = defs {
+        a.push(d);
+    }
+}
+
+/// Une étape = une sous-session : contexte neuf (système + consigne de l'étape), compte rendu à la fin.
+fn run_plan(job: &mut AgentJob, goal: String, mut steps: Vec<PlanStep>, emit: &dyn Fn(AgentEvent)) {
+    let main_history = std::mem::take(&mut job.history);
+    let sys = match main_history.first() {
+        Some(ChatMessage::System(s)) => match s.find(SUMMARY_MARKER) {
+            Some(i) => s[..i].to_string(),
+            None => s.clone(),
+        },
+        _ => String::new(),
+    };
+    let mut defs = tools::definitions(true, job.web, job.rag);
+    push_def(&mut defs, todo_write_def());
+    push_def(&mut defs, step_done_def());
+    let total = steps.len();
+
+    for i in 0..total {
+        if steps[i].status == StepStatus::Done {
+            continue;
+        }
+        if job.stop.load(Ordering::Relaxed) {
+            break;
+        }
+        steps[i].status = StepStatus::Doing;
+        save_plan(&job.cwd, &goal, &steps);
+        emit(AgentEvent::StepStart { index: i, total, title: steps[i].title.clone() });
+        job.history = vec![ChatMessage::System(sys.clone()), ChatMessage::User(step_prompt(&goal, &steps, i))];
+        let out = agent_loop(job, &defs, emit, true);
+        let stopped = job.stop.load(Ordering::Relaxed);
+        let (status, summary) = match (out.summary, out.ended_ok, stopped) {
+            (Some(s), _, _) => (StepStatus::Done, s),
+            (None, _, true) => (StepStatus::Todo, String::new()),
+            (None, true, false) => (StepStatus::Done, out.last_text.chars().take(600).collect()),
+            (None, false, false) => (StepStatus::Failed, out.last_text.chars().take(600).collect()),
+        };
+        steps[i].status = status;
+        steps[i].summary = summary.trim().to_string();
+        save_plan(&job.cwd, &goal, &steps);
+        emit(AgentEvent::StepDone { index: i, status, summary: steps[i].summary.clone() });
+        emit(AgentEvent::PlanReady(steps.clone()));
+        if status != StepStatus::Done {
+            break;
+        }
+    }
+
+    // Retour à la conversation principale : seulement le compte rendu
+    job.history = main_history;
+    let done = steps.iter().filter(|s| s.status == StepStatus::Done).count();
+    let mut report = format!("**Exécution du plan : {done}/{total} étape(s) terminée(s).**\n\n");
+    for (k, s) in steps.iter().enumerate() {
+        let mark = match s.status {
+            StepStatus::Done => "✔",
+            StepStatus::Failed => "✖",
+            _ => "•",
+        };
+        report.push_str(&format!("{mark} **{}. {}**", k + 1, s.title));
+        if !s.summary.is_empty() {
+            report.push_str(&format!(" — {}", s.summary));
+        }
+        report.push('\n');
+    }
+    if done < total {
+        report.push_str("\nLe plan s'est arrêté avant la fin. Tu peux corriger puis cliquer de nouveau sur « Exécuter le plan » : les étapes terminées seront sautées.");
+    }
+    job.history.push(ChatMessage::User("Exécute le plan validé, étape par étape.".into()));
+    job.history.push(ChatMessage::Assistant { content: report.clone(), tool_calls: vec![] });
+    emit(AgentEvent::AssistantStart);
+    emit(AgentEvent::TextDelta(report));
+}
+
+struct LoopOut {
+    /// Compte rendu donné par step_done
+    summary: Option<String>,
+    /// Dernier texte du modèle
+    last_text: String,
+    /// Le modèle a terminé normalement (pas d'erreur ni de limite)
+    ended_ok: bool,
+}
+
+/// Lance la commande de vérification ; renvoie (réussite, sortie).
+fn verify(job: &AgentJob, emit: &dyn Fn(AgentEvent)) -> Option<(bool, String)> {
+    let cmd = job.verify.clone()?;
+    let id = format!("verify_{}", job.turn);
+    let args = json!({"command": cmd, "timeout_secs": 600});
+    emit(AgentEvent::ToolStart { id: id.clone(), name: "verify".into(), args: args.clone() });
+    let out = tools::execute("run_command", &args, &job.cwd, &job.stop, job.turn)
+        .unwrap_or_else(|e| format!("Code de sortie : ?\n{e}"));
+    let ok = out.starts_with("Code de sortie : 0");
+    emit(AgentEvent::ToolResult { id, output: out.clone(), is_error: !ok });
+    Some((ok, out))
+}
+
+fn agent_loop(job: &mut AgentJob, defs: &Value, emit: &dyn Fn(AgentEvent), sub_session: bool) -> LoopOut {
     let stopped = |j: &AgentJob| j.stop.load(Ordering::Relaxed);
     // Taille réelle de la dernière requête, donnée par le serveur
     let mut last_real: Option<u64> = None;
+    let mut out = LoopOut { summary: None, last_text: String::new(), ended_ok: false };
+    // fichiers modifiés depuis la dernière vérification
+    let mut dirty = false;
+    let mut verify_attempts = 0;
 
     for step in 0..job.max_steps {
-        if stopped(&job) {
+        if stopped(job) {
             break;
         }
         // (last_real est remplacé par la mesure de la prochaine réponse)
-        maybe_compact(&mut job, last_real, emit);
+        maybe_compact(job, last_real, emit);
         emit(AgentEvent::AssistantStart);
-        let res = job.client.chat_stream(&job.history, &defs, &job.stop, &mut |ev| match ev {
+        let res = job.client.chat_stream(&job.history, defs, &job.stop, &mut |ev| match ev {
             StreamEvent::Text(t) => emit(AgentEvent::TextDelta(t.to_string())),
             StreamEvent::Reasoning(t) => emit(AgentEvent::ReasoningDelta(t.to_string())),
         });
@@ -321,22 +607,40 @@ fn run(mut job: AgentJob, emit: &dyn Fn(AgentEvent)) {
             }
             Err(e) => {
                 let hint = if e.contains("context") || e.contains("exceed") {
-                    "\nLa conversation dépasse la mémoire du modèle : démarre une nouvelle conversation ou augmente le contexte dans les réglages."
+                    "\nLa conversation dépasse la mémoire du modèle : démarre une nouvelle conversation, utilise /compact ou augmente le contexte dans les réglages."
                 } else {
                     ""
                 };
                 emit(AgentEvent::Error(format!("{e}{hint}")));
-                break;
+                return out;
             }
         };
-        job.history.push(ChatMessage::Assistant {
-            content,
-            tool_calls: calls.clone(),
-        });
+        if !content.trim().is_empty() {
+            out.last_text = content.clone();
+        }
+        job.history.push(ChatMessage::Assistant { content, tool_calls: calls.clone() });
+
         if calls.is_empty() {
-            break;
+            // Le modèle a fini : vérification automatique si des fichiers ont changé
+            if dirty && verify_attempts < 3 {
+                if let Some((ok, output)) = verify(job, emit) {
+                    dirty = false;
+                    verify_attempts += 1;
+                    if !ok {
+                        job.history.push(ChatMessage::User(format!(
+                            "[Vérification automatique] La commande `{}` a échoué :\n{output}\n\
+                             Corrige ces erreurs, puis termine.",
+                            job.verify.clone().unwrap_or_default()
+                        )));
+                        continue;
+                    }
+                }
+            }
+            out.ended_ok = true;
+            return out;
         }
 
+        let mut finished_step = false;
         for call in calls {
             let parsed: Result<Value, String> = if call.arguments.trim().is_empty() {
                 Ok(json!({}))
@@ -345,25 +649,69 @@ fn run(mut job: AgentJob, emit: &dyn Fn(AgentEvent)) {
                     .map_err(|e| format!("Arguments JSON invalides ({e}) : {}", call.arguments))
             };
             let args_for_ui = parsed.clone().unwrap_or_else(|_| json!({"raw": call.arguments}));
-            emit(AgentEvent::ToolStart {
-                id: call.id.clone(),
-                name: call.name.clone(),
-                args: args_for_ui,
-            });
+            emit(AgentEvent::ToolStart { id: call.id.clone(), name: call.name.clone(), args: args_for_ui });
 
             let (output, is_error) = match parsed {
                 Err(e) => (e, true),
-                Ok(_) if stopped(&job) => ("Interrompu par l'utilisateur.".to_string(), true),
+                Ok(_) if stopped(job) => ("Interrompu par l'utilisateur.".to_string(), true),
+                // Outils gérés par l'agent lui-même
+                Ok(args) if call.name == "todo_write" => {
+                    let items: Vec<TodoItem> = serde_json::from_value(args["items"].clone()).unwrap_or_default();
+                    let n = items.len();
+                    emit(AgentEvent::Todos(items));
+                    (format!("Liste mise à jour ({n} éléments)."), false)
+                }
+                Ok(args) if call.name == "plan_write" => {
+                    let steps: Vec<PlanStep> = serde_json::from_value(args["steps"].clone()).unwrap_or_default();
+                    if steps.is_empty() {
+                        ("Plan vide : donne au moins une étape avec title et details.".into(), true)
+                    } else {
+                        let goal = job
+                            .history
+                            .iter()
+                            .rev()
+                            .find_map(|m| m.user_text().map(String::from))
+                            .unwrap_or_default();
+                        save_plan(&job.cwd, &goal, &steps);
+                        let n = steps.len();
+                        emit(AgentEvent::PlanReady(steps));
+                        (
+                            format!(
+                                "Plan enregistré ({n} étapes) dans .braise/plan.md. Résume-le en 2-3 lignes et \
+                                 demande à l'utilisateur de le valider."
+                            ),
+                            false,
+                        )
+                    }
+                }
+                Ok(args) if call.name == "step_done" && sub_session => {
+                    // On vérifie avant d'accepter la fin de l'étape
+                    let failed = if dirty && verify_attempts < 3 {
+                        verify_attempts += 1;
+                        dirty = false;
+                        match verify(job, emit) {
+                            Some((false, o)) => Some(o),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    match failed {
+                        Some(o) => (
+                            format!("La vérification automatique a échoué, corrige d'abord ces erreurs puis rappelle step_done :\n{o}"),
+                            true,
+                        ),
+                        None => {
+                            out.summary = Some(args["summary"].as_str().unwrap_or("").to_string());
+                            finished_step = true;
+                            ("Étape enregistrée.".into(), false)
+                        }
+                    }
+                }
                 Ok(args) => {
-                    let allowed = if tools::needs_approval(&call.name)
-                        && !job.auto_approve.load(Ordering::Relaxed)
-                    {
+                    let allowed = if tools::needs_approval(&call.name) && !job.auto_approve.load(Ordering::Relaxed) {
                         let (rtx, rrx) = mpsc::channel();
-                        emit(AgentEvent::Permission {
-                            name: call.name.clone(),
-                            args: args.clone(),
-                            reply: rtx,
-                        });
+                        emit(AgentEvent::Permission { name: call.name.clone(), args: args.clone(), reply: rtx });
                         match rrx.recv() {
                             Ok(Decision::Allow) => true,
                             Ok(Decision::AllowSession) => {
@@ -379,22 +727,27 @@ fn run(mut job: AgentJob, emit: &dyn Fn(AgentEvent)) {
                         ("L'utilisateur a refusé cette action.".to_string(), true)
                     } else {
                         match tools::execute(&call.name, &args, &job.cwd, &job.stop, job.turn) {
-                            Ok(o) => (o, false),
+                            Ok(o) => {
+                                if matches!(call.name.as_str(), "write_file" | "edit_file") {
+                                    dirty = true;
+                                }
+                                (o, false)
+                            }
                             Err(e) => (e, true),
                         }
                     }
                 }
             };
 
-            emit(AgentEvent::ToolResult {
-                id: call.id.clone(),
-                output: output.clone(),
-                is_error,
-            });
+            emit(AgentEvent::ToolResult { id: call.id.clone(), output: output.clone(), is_error });
             job.history.push(ChatMessage::Tool {
                 call_id: call.id,
                 content: if is_error { format!("Error: {output}") } else { output },
             });
+        }
+        if finished_step {
+            out.ended_ok = true;
+            return out;
         }
 
         if step + 1 == job.max_steps {
@@ -404,9 +757,7 @@ fn run(mut job: AgentJob, emit: &dyn Fn(AgentEvent)) {
             )));
         }
     }
-    emit(AgentEvent::Finished {
-        history: job.history,
-    });
+    out
 }
 
 #[cfg(test)]
@@ -474,6 +825,8 @@ mod tests {
             turn: 1,
             rag: false,
             compact_only: false,
+            mode: Mode::Normal,
+            verify: None,
         };
         let events = std::sync::Mutex::new(Vec::new());
         run(job, &|e| events.lock().unwrap().push(e));
@@ -553,6 +906,8 @@ mod tests {
             turn: 1,
             rag: false,
             compact_only: false,
+            mode: Mode::Normal,
+            verify: None,
         }
     }
 
@@ -631,5 +986,129 @@ mod tests {
         let hist = events.iter().find_map(|e| match e { AgentEvent::Finished { history } => Some(history.clone()), _ => None }).unwrap();
         assert_eq!(hist.len(), 1, "il ne reste que le prompt système avec le résumé");
         assert!(matches!(&hist[0], ChatMessage::System(s) if s.contains("on a parlé de Rust")));
+    }
+
+    /// Faux serveur scénarisé : une réponse (liste de morceaux SSE JSON) par requête.
+    fn scripted_server(script: Vec<Vec<Value>>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", l.local_addr().unwrap());
+        let h = std::thread::spawn(move || {
+            let mut bodies = Vec::new();
+            for events in script {
+                let (mut s, _) = l.accept().unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    r.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() { break; }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; len];
+                r.read_exact(&mut body).unwrap();
+                bodies.push(String::from_utf8(body).unwrap());
+                let mut out = String::new();
+                for e in events { out.push_str(&format!("data: {e}\n\n")); }
+                out.push_str("data: [DONE]\n\n");
+                write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", out.len(), out).unwrap();
+            }
+            bodies
+        });
+        (url, h)
+    }
+
+    fn call(id: &str, name: &str, args: Value) -> Value {
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":id,"function":{"name":name,"arguments":args.to_string()}}]}}]})
+    }
+    fn text(t: &str) -> Value {
+        json!({"choices":[{"delta":{"content":t}}]})
+    }
+
+    fn tmp_project(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("braise_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn plan_mode_is_read_only_and_emits_plan() {
+        let steps = json!({"steps": [{"title": "Créer le module", "details": "src/a.rs"}, {"title": "Tester", "details": "cargo test"}]});
+        let (url, server) = scripted_server(vec![vec![call("p1", "plan_write", steps)], vec![text("Voici le plan, valide-le.")]]);
+        let dir = tmp_project("plan");
+        let mut job = job_with(&url, vec![ChatMessage::System("Système".into()), ChatMessage::User("Ajoute un module".into())], 32768);
+        job.cwd = dir.clone();
+        job.tools = true;
+        job.max_steps = 6;
+        job.mode = Mode::Plan;
+        let events = std::sync::Mutex::new(Vec::new());
+        run(job, &|e| events.lock().unwrap().push(e));
+        let bodies = server.join().unwrap();
+        assert!(bodies[0].contains("PLANNING MODE") && bodies[0].contains("plan_write"));
+        assert!(!bodies[0].contains("\"write_file\"") && !bodies[0].contains("\"run_command\""), "aucun outil d'écriture en mode Plan");
+        let events = events.into_inner().unwrap();
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::PlanReady(s) if s.len() == 2)));
+        let hist = events.iter().find_map(|e| match e { AgentEvent::Finished { history } => Some(history.clone()), _ => None }).unwrap();
+        assert!(matches!(&hist[0], ChatMessage::System(s) if s == "Système"), "le prompt système est restauré");
+        assert!(std::fs::read_to_string(dir.join(".braise/plan.md")).unwrap().contains("Créer le module"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn execute_runs_each_step_in_fresh_context() {
+        let (url, server) = scripted_server(vec![
+            vec![call("s1", "step_done", json!({"summary": "Module créé dans src/a.rs"}))],
+            vec![call("s2", "step_done", json!({"summary": "Tests ajoutés"}))],
+        ]);
+        let dir = tmp_project("exec");
+        let steps = vec![
+            PlanStep { title: "Créer le module".into(), details: "src/a.rs".into(), status: StepStatus::Todo, summary: String::new() },
+            PlanStep { title: "Tester".into(), details: "cargo test".into(), status: StepStatus::Todo, summary: String::new() },
+        ];
+        let long_history = vec![ChatMessage::System("Système".into()), ChatMessage::User("VIEILLE CONVERSATION".into())];
+        let mut job = job_with(&url, long_history, 32768);
+        job.cwd = dir.clone();
+        job.tools = true;
+        job.max_steps = 6;
+        job.mode = Mode::Execute { goal: "Ajouter un module".into(), steps };
+        let events = std::sync::Mutex::new(Vec::new());
+        run(job, &|e| events.lock().unwrap().push(e));
+        let bodies = server.join().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert!(!bodies[0].contains("VIEILLE CONVERSATION") && !bodies[1].contains("VIEILLE CONVERSATION"), "contexte neuf");
+        assert!(bodies[0].contains("étape 1/2") && bodies[1].contains("étape 2/2"));
+        assert!(bodies[1].contains("Module créé dans src/a.rs"), "l'étape 2 reçoit le compte rendu de l'étape 1");
+        let events = events.into_inner().unwrap();
+        assert_eq!(events.iter().filter(|e| matches!(e, AgentEvent::StepDone { status: StepStatus::Done, .. })).count(), 2);
+        let hist = events.iter().find_map(|e| match e { AgentEvent::Finished { history } => Some(history.clone()), _ => None }).unwrap();
+        assert!(matches!(hist.last(), Some(ChatMessage::Assistant { content, .. }) if content.contains("2/2")));
+        assert!(hist.iter().any(|m| m.user_text() == Some("VIEILLE CONVERSATION")), "la conversation principale est rendue");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn failed_verification_is_sent_back_to_model() {
+        let (url, server) = scripted_server(vec![
+            vec![call("w1", "write_file", json!({"path": "a.txt", "content": "x"}))],
+            vec![text("Terminé.")],
+            vec![text("J'ai corrigé.")],
+        ]);
+        let dir = tmp_project("verify");
+        let mut job = job_with(&url, vec![ChatMessage::System("s".into()), ChatMessage::User("écris".into())], 32768);
+        job.cwd = dir.clone();
+        job.tools = true;
+        job.max_steps = 6;
+        job.auto_approve.store(true, Ordering::Relaxed);
+        job.verify = Some("Write-Output 'erreur E0425 ligne 3'; exit 3".into());
+        let events = std::sync::Mutex::new(Vec::new());
+        run(job, &|e| events.lock().unwrap().push(e));
+        let bodies = server.join().unwrap();
+        assert_eq!(bodies.len(), 3);
+        assert!(bodies[2].contains("Vérification automatique") && bodies[2].contains("E0425"));
+        let events = events.into_inner().unwrap();
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::ToolStart { name, .. } if name == "verify")));
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
