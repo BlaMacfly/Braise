@@ -237,6 +237,8 @@ pub struct BraiseApp {
     desktop_link: bool,
     /// Mode Plan : la prochaine demande produit un plan au lieu d'agir
     plan_mode: bool,
+    /// Fichiers du projet pour l'autocomplétion @fichier : (dossier, date, liste)
+    file_index: (String, Option<std::time::Instant>, Vec<String>),
 }
 
 impl BraiseApp {
@@ -321,6 +323,7 @@ impl BraiseApp {
             install_msg: None,
             desktop_link: true,
             plan_mode: false,
+            file_index: (String::new(), None, Vec::new()),
         };
         update::cleanup_old();
         rag::configure(&app.settings.rag_model, app.settings.rag_gpu);
@@ -442,15 +445,28 @@ impl BraiseApp {
         engine::find_mmproj(&PathBuf::from(&self.settings.model_path))
     }
 
+    /// Décodage spéculatif choisi (auto = brouillon s'il est présent, sinon ngram).
+    fn spec(&self) -> engine::Spec {
+        let draft = engine::find_draft(&PathBuf::from(&self.settings.model_path));
+        match self.settings.spec_mode.as_str() {
+            "off" => engine::Spec::Off,
+            "ngram" => engine::Spec::Ngram,
+            "draft" => draft.map(engine::Spec::Draft).unwrap_or(engine::Spec::Off),
+            _ => draft.map(engine::Spec::Draft).unwrap_or(engine::Spec::Ngram),
+        }
+    }
+
     fn start_engine(&mut self, ctx: &egui::Context) {
         self.engine.clear_error();
         let mmproj = self.mmproj();
+        let spec = self.spec();
         self.engine.start(
             &PathBuf::from(&self.settings.model_path),
             mmproj.as_deref(),
             self.settings.ctx_size,
             self.settings.gpu_layers,
             self.settings.kv_quant,
+            spec,
             ctx,
         );
     }
@@ -471,6 +487,80 @@ impl BraiseApp {
         } else {
             Client::new(&self.settings.base_url, &self.settings.model, &self.settings.api_key, temp)
         }
+    }
+
+    /// Liste des fichiers du projet (rafraîchie toutes les 30 s ou au changement de dossier).
+    fn project_files(&mut self) -> &[String] {
+        let dir = self.settings.working_dir.trim().to_string();
+        let stale = self.file_index.0 != dir
+            || self.file_index.1.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(30));
+        if stale {
+            let cwd = self.cwd();
+            let files = if cwd.is_dir() { tools::list_project_files(&cwd, 5_000) } else { Vec::new() };
+            self.file_index = (dir, Some(std::time::Instant::now()), files);
+        }
+        &self.file_index.2
+    }
+
+    /// Mention en cours de saisie à la fin du texte (« @src/ma »), sans le @.
+    fn current_mention(&self) -> Option<String> {
+        if self.input.ends_with(char::is_whitespace) {
+            return None;
+        }
+        let last = self.input.rsplit(char::is_whitespace).next()?;
+        last.strip_prefix('@').map(String::from)
+    }
+
+    /// Les mentions @chemin qui désignent un fichier du projet deviennent des pièces jointes.
+    fn attach_mentions(&mut self) {
+        let cwd = self.cwd();
+        let paths: Vec<PathBuf> = self
+            .input
+            .split_whitespace()
+            .filter_map(|w| w.strip_prefix('@'))
+            .map(|p| p.trim_end_matches([',', '.', ';', ':', ')', '!', '?']))
+            .filter(|p| !p.is_empty())
+            .map(|p| cwd.join(p))
+            .filter(|p| p.is_file())
+            .collect();
+        for p in paths {
+            let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            if self.attachments.iter().any(|a| a.name == name) {
+                continue;
+            }
+            match attachment_from_path(&p) {
+                Ok(mut a) => {
+                    // nom relatif, plus parlant pour le modèle
+                    a.name = p.strip_prefix(&cwd).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+                    self.attachments.push(a);
+                }
+                Err(e) => self.entries.push(Entry::Error(e)),
+            }
+        }
+    }
+
+    /// Commande de formatage du projet (détection automatique).
+    fn format_cmd(&self) -> Option<String> {
+        if !self.settings.format_enabled {
+            return None;
+        }
+        tools::detect_format_cmd(&self.cwd())
+    }
+
+    /// Instructions de l'onglet Codage, avec la carte du dépôt si elle est activée.
+    fn code_system_prompt(&self, cwd: &std::path::Path, web: bool) -> String {
+        let mut s = agent::system_prompt(cwd, web);
+        if self.settings.repo_map {
+            let map = tools::repo_map(cwd, 6_000);
+            if !map.trim().is_empty() {
+                s.push_str(
+                    "\n\n# Repository map (auto-generated: code files and their declarations)\n\
+                     Use it to know where to look; always read a file before editing it.\n",
+                );
+                s.push_str(&map);
+            }
+        }
+        s
     }
 
     /// Commande de vérification du projet (réglage du dossier, sinon détection automatique).
@@ -503,7 +593,7 @@ impl BraiseApp {
             return;
         }
         let web = self.settings.web_access;
-        let sys = agent::system_prompt(&cwd, web);
+        let sys = self.code_system_prompt(&cwd, web);
         match self.history.first_mut() {
             Some(ChatMessage::System(s)) => *s = sys,
             _ => self.history.insert(0, ChatMessage::System(sys)),
@@ -534,6 +624,8 @@ impl BraiseApp {
             compact_only: false,
             mode: Mode::Execute { goal: plan.goal.clone(), steps: plan.steps.clone() },
             verify: self.verify_cmd(),
+            format: self.format_cmd(),
+            review: self.settings.review_enabled,
         };
         self.rx = Some(agent::spawn(job, ctx.clone()));
     }
@@ -812,6 +904,9 @@ impl BraiseApp {
     }
 
     fn send(&mut self, ctx: &egui::Context, voice: bool) {
+        if !self.running() && !self.input.trim().starts_with('/') {
+            self.attach_mentions();
+        }
         let mut text = self.input.trim().to_string();
         if (text.is_empty() && self.attachments.is_empty()) || self.running() {
             return;
@@ -866,7 +961,7 @@ impl BraiseApp {
         self.settings.save();
         // Prompt système recalculé à chaque envoi (date, accès web à jour)
         let web = self.settings.web_access;
-        let sys = if coding { agent::system_prompt(&cwd, web) } else { agent::chat_system_prompt(web) };
+        let sys = if coding { self.code_system_prompt(&cwd, web) } else { agent::chat_system_prompt(web) };
         match self.history.first_mut() {
             Some(ChatMessage::System(s)) => {
                 // garder le résumé d'une éventuelle compaction
@@ -928,6 +1023,8 @@ impl BraiseApp {
             compact_only: false,
             mode: if planning { Mode::Plan } else { Mode::Normal },
             verify: if coding { self.verify_cmd() } else { None },
+            format: if coding { self.format_cmd() } else { None },
+            review: coding && !planning && self.settings.review_enabled,
         };
         self.rx = Some(agent::spawn(job, ctx.clone()));
     }
@@ -963,6 +1060,8 @@ impl BraiseApp {
             compact_only: true,
             mode: Mode::Normal,
             verify: None,
+            format: None,
+            review: false,
         };
         self.rx = Some(agent::spawn(job, ctx.clone()));
     }
@@ -979,7 +1078,20 @@ impl BraiseApp {
             let is_vision = p
                 .file_name()
                 .is_some_and(|n| n.to_string_lossy().to_lowercase().starts_with("mmproj"));
-            if is_vision {
+            let is_draft = p
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().to_lowercase().starts_with("dspark"));
+            if is_draft {
+                // rangé à côté du modèle principal pour être trouvé automatiquement
+                let model = PathBuf::from(&self.settings.model_path);
+                if let (Some(dir), Some(name)) = (model.parent(), p.file_name()) {
+                    let dest = dir.join(name);
+                    if dest != p && std::fs::rename(&p, &dest).is_err() {
+                        let _ = std::fs::copy(&p, &dest);
+                    }
+                }
+                self.entries.push(Entry::Info("Brouillon installé : génération accélérée. Redémarrage du moteur…".into()));
+            } else if is_vision {
                 self.settings.mmproj_path = p.display().to_string();
                 self.settings.vision = true;
                 self.entries.push(Entry::Info("Vision installée. Redémarrage du moteur…".into()));
@@ -1710,6 +1822,38 @@ impl BraiseApp {
             ui.add_space(2.0);
         }
 
+        // Autocomplétion des mentions @fichier
+        let mut pick_mention: Option<String> = None;
+        if let Some(q) = self.current_mention() {
+            let sugg = tools::suggest_files(self.project_files(), &q, 8);
+            if !sugg.is_empty() {
+                if has_focus && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab)) {
+                    pick_mention = Some(sugg[0].clone());
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("@ joindre :").color(ACCENT).small());
+                    for f in &sugg {
+                        if ui.small_button(f).on_hover_text("Joindre ce fichier à ton message (Tab = le premier)").clicked() {
+                            pick_mention = Some(f.clone());
+                        }
+                    }
+                });
+            }
+        }
+        if let Some(f) = pick_mention {
+            if let Some(pos) = self.input.rfind('@') {
+                self.input.truncate(pos);
+                self.input.push_str(&format!("@{f} "));
+            }
+            // curseur à la fin du texte
+            if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), self.input_id) {
+                let end = egui::text::CCursor::new(self.input.chars().count());
+                st.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+                st.store(ui.ctx(), self.input_id);
+            }
+            self.focus_input = true;
+        }
+
         let mut send = enter;
         ui.horizontal(|ui| {
             let w = ui.available_width() - 100.0;
@@ -1981,6 +2125,26 @@ impl BraiseApp {
                 .on_hover_text("Plus bas = code plus prévisible, moins d'inventions. 0,2 à 0,3 conseillé.");
             ui.end_row();
         });
+        let fmt = tools::detect_format_cmd(&self.cwd());
+        ui.checkbox(
+            &mut self.settings.format_enabled,
+            format!(
+                "Formatage automatique du code modifié{}",
+                match &fmt {
+                    Some(c) => format!(" ({})", c.replace(" {files}", "")),
+                    None => " (aucun formateur détecté pour ce projet)".into(),
+                }
+            ),
+        );
+        ui.checkbox(
+            &mut self.settings.repo_map,
+            "Carte du dépôt : donner au modèle la liste des fichiers et de leurs fonctions (≈ 2 000 tokens)",
+        )
+        .on_hover_text("Le modèle voit l'architecture d'un coup d'œil au lieu de lire des dizaines de fichiers.");
+        ui.checkbox(
+            &mut self.settings.review_enabled,
+            "Relecture critique : en fin de tâche, une session neuve relit le diff et signale les vrais bugs",
+        );
         ui.label(
             RichText::new("Astuce : pour une grosse tâche, active « 🗺 Plan » sous la zone de saisie. Chaque étape tourne alors dans une session neuve.")
                 .color(WEAK)
@@ -2406,6 +2570,47 @@ impl BraiseApp {
                      Avec 20 Go de VRAM, permet environ 64k tokens de contexte au lieu de 32k.\n\
                      Si le moteur refuse de démarrer, décoche cette option.",
                 );
+            ui.end_row();
+            ui.label("Accélération");
+            ui.horizontal(|ui| {
+                let draft = engine::find_draft(&PathBuf::from(&self.settings.model_path));
+                let label = |k: &str| match k {
+                    "draft" => "Brouillon (dspark)",
+                    "ngram" => "Répétitions (ngram)",
+                    "off" => "Aucune",
+                    _ => "Automatique",
+                };
+                egui::ComboBox::from_id_salt("spec_mode")
+                    .selected_text(label(&self.settings.spec_mode))
+                    .show_ui(ui, |ui| {
+                        for k in ["auto", "draft", "ngram", "off"] {
+                            ui.selectable_value(&mut self.settings.spec_mode, k.to_string(), label(k));
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "Décodage spéculatif : un brouillon propose plusieurs tokens, le modèle les valide d'un coup.\n\
+                         • Brouillon : petit modèle dspark (0,5 Go), génération souvent 1,5 à 2,5× plus rapide.\n\
+                         • Répétitions : sans modèle en plus, accélère surtout la réécriture de code.\n\
+                         • Automatique : le brouillon s'il est installé, sinon les répétitions.\n\
+                         Redémarre le moteur après un changement. S'il refuse de démarrer, choisis « Aucune ».",
+                    );
+                match draft {
+                    Some(_) => {
+                        ui.label(RichText::new("✅ brouillon installé").color(OK).small());
+                    }
+                    None => {
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("Télécharger le brouillon (0,5 Go)").small())
+                            .on_hover_text("Fichier dspark-Inkling-2-Mini-Q8_0.gguf du dépôt unsloth, rangé à côté du modèle.")
+                            .clicked()
+                        {
+                            self.engine.stop();
+                            self.engine.download_model(&self.settings.hf_repo, "dspark-Inkling-2-Mini-Q8_0.gguf", ctx);
+                        }
+                    }
+                }
+            });
             ui.end_row();
             ui.label("Couches sur le GPU");
             ui.add(egui::DragValue::new(&mut self.settings.gpu_layers).range(0..=999))

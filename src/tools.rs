@@ -85,6 +85,153 @@ pub fn detect_verify_cmd(dir: &Path) -> Option<String> {
     None
 }
 
+/// Devine la commande de formatage du projet ({files} = fichiers modifiés).
+pub fn detect_format_cmd(dir: &Path) -> Option<String> {
+    let read = |f: &str| fs::read_to_string(dir.join(f)).unwrap_or_default();
+    if dir.join("Cargo.toml").exists() {
+        return Some("cargo fmt".into());
+    }
+    if dir.join("package.json").exists() && read("package.json").contains("prettier") {
+        return Some("npx --no-install prettier --write --log-level warn {files}".into());
+    }
+    let py = read("pyproject.toml");
+    if py.contains("ruff") {
+        return Some("ruff format {files}".into());
+    }
+    if py.contains("black") {
+        return Some("black -q {files}".into());
+    }
+    if dir.join("go.mod").exists() {
+        return Some("gofmt -w {files}".into());
+    }
+    None
+}
+
+// ------------------------------------------------------------------ carte du dépôt
+
+const MAP_EXTS: &[&str] = &[
+    "rs", "py", "js", "mjs", "ts", "tsx", "jsx", "java", "kt", "c", "h", "cc", "cpp", "hpp", "cs", "go", "rb",
+    "php", "swift", "scala", "lua", "dart", "vue", "svelte", "gd",
+];
+
+fn skipped_dir(rel: &str) -> bool {
+    let r = format!("/{rel}");
+    ["/node_modules/", "/target/", "/dist/", "/build/", "/.git/", "/vendor/", "/.venv/", "/__pycache__/", "/bin/", "/obj/"]
+        .iter()
+        .any(|d| r.contains(d))
+}
+
+/// Carte compacte du projet : fichiers de code et leurs déclarations (fonctions, types…), sans le contenu.
+/// Le modèle voit l'architecture d'un coup d'œil au lieu de lire des dizaines de fichiers.
+pub fn repo_map(root: &Path, budget: usize) -> String {
+    let sym = regex::Regex::new(
+        r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:(?:async|unsafe|const|export|default|public|private|protected|internal|static|abstract|final|override|extern)\s+)*(?:fn|struct|enum|trait|impl|mod|class|interface|type|def|function|func|record|object|namespace|module)\b",
+    )
+    .unwrap();
+    let mut files: Vec<(String, PathBuf)> = ignore::WalkBuilder::new(root)
+        .build()
+        .flatten()
+        .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+        .filter(|e| {
+            e.path()
+                .extension()
+                .is_some_and(|x| MAP_EXTS.contains(&x.to_string_lossy().to_lowercase().as_str()))
+        })
+        .filter(|e| e.metadata().map(|m| m.len() < 300_000).unwrap_or(false))
+        .map(|e| (rel(root, e.path()), e.path().to_path_buf()))
+        .filter(|(r, _)| !skipped_dir(r))
+        .take(400)
+        .collect();
+    files.sort();
+    let mut out = String::new();
+    let mut rest = Vec::new();
+    for (r, p) in &files {
+        if out.len() >= budget {
+            rest.push(r.clone());
+            continue;
+        }
+        let text = fs::read_to_string(p).unwrap_or_default();
+        let syms: Vec<String> = text
+            .lines()
+            .filter(|l| sym.is_match(l))
+            .take(40)
+            .map(|l| {
+                let t = l.trim().trim_end_matches('{').trim_end_matches(':').trim_end();
+                truncate_chars(t, 110)
+            })
+            .collect();
+        out.push_str(r);
+        out.push('\n');
+        for s in syms {
+            out.push_str("  ");
+            out.push_str(&s);
+            out.push('\n');
+        }
+    }
+    if !rest.is_empty() {
+        let names: Vec<String> = rest.iter().take(60).cloned().collect();
+        out.push_str(&format!("(+{} autres fichiers : {})\n", rest.len(), names.join(", ")));
+    }
+    out
+}
+
+/// Fichiers du projet (chemins relatifs), pour l'autocomplétion des mentions @fichier.
+pub fn list_project_files(root: &Path, max: usize) -> Vec<String> {
+    let mut v: Vec<String> = ignore::WalkBuilder::new(root)
+        .build()
+        .flatten()
+        .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+        .map(|e| rel(root, e.path()))
+        .filter(|r| !skipped_dir(r))
+        .take(max)
+        .collect();
+    v.sort();
+    v
+}
+
+/// Suggestions pour une mention @partiel : priorité aux noms de fichiers qui commencent par le texte.
+pub fn suggest_files(files: &[String], query: &str, max: usize) -> Vec<String> {
+    let q = query.to_lowercase().replace('\\', "/");
+    let mut scored: Vec<(u8, &String)> = files
+        .iter()
+        .filter_map(|f| {
+            let l = f.to_lowercase();
+            let name = l.rsplit('/').next().unwrap_or(&l);
+            if q.is_empty() {
+                Some((2, f))
+            } else if name.starts_with(&q) {
+                Some((0, f))
+            } else if l.starts_with(&q) || name.contains(&q) {
+                Some((1, f))
+            } else if l.contains(&q) {
+                Some((2, f))
+            } else {
+                None
+            }
+        })
+        .collect();
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.len().cmp(&b.1.len())));
+    scored.into_iter().take(max).map(|(_, f)| f.clone()).collect()
+}
+
+/// Diff (format unifié) de tout ce qui a été modifié pendant un tour.
+pub fn turn_diff(turn: u64) -> String {
+    let b = BACKUPS.lock().unwrap();
+    let mut out = String::new();
+    for bk in b.iter().filter(|x| x.turn == turn) {
+        let old = bk.original.as_deref().map(|v| String::from_utf8_lossy(v).into_owned()).unwrap_or_default();
+        let new = fs::read(&bk.path).map(|v| String::from_utf8_lossy(&v).into_owned()).unwrap_or_default();
+        if old == new {
+            continue;
+        }
+        let name = bk.path.display().to_string();
+        let diff = similar::TextDiff::from_lines(&old, &new);
+        out.push_str(&diff.unified_diff().context_radius(3).header(&name, &name).to_string());
+        out.push('\n');
+    }
+    clip_head_tail(&out, 4_000, 10_000)
+}
+
 // ------------------------------------------------------------------ mémoire personnelle
 
 pub fn memory_path() -> PathBuf {
@@ -258,6 +405,8 @@ pub fn summary(name: &str, args: &Value) -> String {
         "fetch_url" => format!("Lire la page  {}", truncate_chars(s(args, "url"), 100)),
         "remember" => format!("Mémoriser  «{}»", truncate_chars(s(args, "fact"), 100)),
         "verify" => format!("Vérification automatique  {}", truncate_chars(s(args, "command"), 100)),
+        "format" => format!("Formatage  {}", truncate_chars(s(args, "command"), 100)),
+        "review" => "Relecture critique des modifications".into(),
         "todo_write" => "Mise à jour de la liste de tâches".into(),
         "plan_write" => "Plan enregistré".into(),
         "step_done" => "Étape terminée".into(),
@@ -691,6 +840,42 @@ mod tests {
         assert_eq!(detect_verify_cmd(&dir), None);
         fs::write(dir.join("Cargo.toml"), "[package]").unwrap();
         assert!(detect_verify_cmd(&dir).unwrap().starts_with("cargo check"));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn repo_map_lists_declarations_only() {
+        let dir = std::env::temp_dir().join(format!("braise_map_{}", std::process::id()));
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::create_dir_all(dir.join("node_modules/x")).unwrap();
+        fs::write(dir.join("src/lib.rs"), "pub struct Moteur {\n    x: u32,\n}\nimpl Moteur {\n    pub fn demarrer(&self) -> bool {\n        let corps = 1;\n        true\n    }\n}\n").unwrap();
+        fs::write(dir.join("node_modules/x/index.js"), "function cache() {}").unwrap();
+        let map = repo_map(&dir, 5000);
+        assert!(map.contains("src/lib.rs") && map.contains("pub struct Moteur") && map.contains("pub fn demarrer(&self) -> bool"), "{map}");
+        assert!(!map.contains("let corps") && !map.contains("node_modules"), "{map}");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn mention_suggestions_prefer_file_names() {
+        let files = vec!["src/app.rs".to_string(), "src/agent.rs".into(), "docs/apprendre.md".into(), "Cargo.toml".into()];
+        let s = suggest_files(&files, "app", 5);
+        assert_eq!(s[0], "src/app.rs");
+        assert!(s.contains(&"docs/apprendre.md".to_string()) && !s.contains(&"Cargo.toml".to_string()));
+    }
+
+    #[test]
+    fn diff_and_formatter_detection() {
+        let dir = std::env::temp_dir().join(format!("braise_diff_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.txt"), "un\ndeux\ntrois\n").unwrap();
+        let turn = 777_001;
+        execute("edit_file", &json!({"path": "a.txt", "old_string": "deux", "new_string": "DEUX"}), &dir, &AtomicBool::new(false), turn).unwrap();
+        let d = turn_diff(turn);
+        assert!(d.contains("-deux") && d.contains("+DEUX"), "{d}");
+        assert_eq!(detect_format_cmd(&dir), None);
+        fs::write(dir.join("Cargo.toml"), "[package]").unwrap();
+        assert_eq!(detect_format_cmd(&dir).as_deref(), Some("cargo fmt"));
         fs::remove_dir_all(&dir).ok();
     }
 }

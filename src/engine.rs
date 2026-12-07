@@ -346,6 +346,7 @@ impl Engine {
         ctx_size: u32,
         gpu_layers: i32,
         kv_quant: bool,
+        spec: Spec,
         ctx: &eframe::egui::Context,
     ) {
         if self.is_busy() {
@@ -379,6 +380,19 @@ impl Engine {
             // Cache KV en 8 bits : ~2x moins de mémoire vidéo par token de contexte
             // (le cache V quantifié exige la flash attention)
             cmd.args(["-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0"]);
+        }
+        // Décodage spéculatif : un brouillon propose plusieurs tokens, le modèle les valide d'un coup
+        match &spec {
+            Spec::Off => {}
+            Spec::Ngram => {
+                cmd.args(["--spec-type", "ngram-mod"]);
+            }
+            Spec::Draft(path) => {
+                cmd.args(["--spec-type", "draft-dspark", "-ngld", "999", "-md"]).arg(path);
+                if kv_quant {
+                    cmd.args(["-ctkd", "q8_0", "-ctvd", "q8_0"]);
+                }
+            }
         }
         cmd
             .current_dir(exe.parent().unwrap())
@@ -574,4 +588,22 @@ pub fn find_mmproj(model: &Path) -> Option<PathBuf> {
     // préférence : F16 (bon compromis), puis le reste
     found.sort_by_key(|p| !p.to_string_lossy().to_lowercase().contains("f16"));
     found.into_iter().next()
+}
+/// Décodage spéculatif.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Spec {
+    Off,
+    /// Sans modèle supplémentaire : réutilise les suites de tokens déjà vues (efficace pour le code)
+    Ngram,
+    /// Petit modèle brouillon (ex. dspark-Inkling-2-Mini-Q8_0.gguf)
+    Draft(PathBuf),
+}
+
+/// Modèle brouillon rangé à côté du modèle principal, s'il existe.
+pub fn find_draft(model: &Path) -> Option<PathBuf> {
+    let dir = model.parent()?;
+    fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| {
+        let n = p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+        n.ends_with(".gguf") && (n.starts_with("dspark") || n.contains("dflash") || n.contains("-draft"))
+    })
 }

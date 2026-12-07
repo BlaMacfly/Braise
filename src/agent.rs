@@ -69,6 +69,70 @@ pub struct AgentJob {
     pub mode: Mode,
     /// Commande de vérification (compilation / tests) lancée après chaque modification
     pub verify: Option<String>,
+    /// Commande de formatage ({files} = fichiers modifiés), lancée avant la vérification
+    pub format: Option<String>,
+    /// Relecture critique des modifications en fin de tâche
+    pub review: bool,
+}
+
+const REVIEW_PROMPT: &str = "Tu es un relecteur de code exigeant. On te donne le diff des modifications faites \
+par un autre développeur. Cherche uniquement de VRAIS problèmes : bugs, erreurs de logique, cas limites non gérés, \
+code cassé ou incohérent avec le reste du diff, appels à des fonctions qui n'existent pas, failles évidentes. \
+Ignore le style, le nommage et les préférences personnelles. Réponds par une liste courte (5 points maximum), \
+chaque point avec le fichier et la ligne concernés, ou exactement « AUCUN PROBLÈME » s'il n'y a rien d'important.";
+
+fn no_issue(text: &str) -> bool {
+    let u = text.to_uppercase();
+    u.contains("AUCUN PROBLÈME") || u.contains("AUCUN PROBLEME") || u.contains("NO ISSUE") || u.trim().is_empty()
+}
+
+/// Formate les fichiers modifiés pendant ce tour.
+fn format_changes(job: &AgentJob, emit: &dyn Fn(AgentEvent)) {
+    let Some(cmd) = job.format.clone() else { return };
+    let files: Vec<String> = tools::changed_files(job.turn)
+        .into_iter()
+        .filter(|f| Path::new(f).is_file())
+        .collect();
+    if files.is_empty() {
+        return;
+    }
+    let quoted: Vec<String> = files.iter().map(|f| format!("'{}'", f.replace('\'', "''"))).collect();
+    let cmd = cmd.replace("{files}", &quoted.join(" "));
+    let id = format!("format_{}_{}", job.turn, files.len());
+    let args = json!({"command": cmd, "timeout_secs": 120});
+    emit(AgentEvent::ToolStart { id: id.clone(), name: "format".into(), args: args.clone() });
+    let out = tools::execute("run_command", &args, &job.cwd, &job.stop, job.turn).unwrap_or_else(|e| e);
+    let ok = out.starts_with("Code de sortie : 0");
+    emit(AgentEvent::ToolResult { id, output: out, is_error: !ok });
+}
+
+/// Relecture par une session neuve qui ne voit que le diff. Renvoie les problèmes trouvés.
+fn review(job: &AgentJob, emit: &dyn Fn(AgentEvent)) -> Option<String> {
+    let diff = tools::turn_diff(job.turn);
+    if diff.trim().is_empty() {
+        return None;
+    }
+    let id = format!("review_{}", job.turn);
+    emit(AgentEvent::ToolStart { id: id.clone(), name: "review".into(), args: json!({}) });
+    let req = [
+        ChatMessage::System(REVIEW_PROMPT.into()),
+        ChatMessage::User(format!("Voici le diff à relire :\n```diff\n{diff}\n```")),
+    ];
+    match job.client.complete(&req, &job.stop) {
+        Ok(text) => {
+            let clean = no_issue(&text);
+            emit(AgentEvent::ToolResult {
+                id,
+                output: if clean { "Aucun problème relevé.".into() } else { text.clone() },
+                is_error: false,
+            });
+            (!clean).then_some(text)
+        }
+        Err(e) => {
+            emit(AgentEvent::ToolResult { id, output: e, is_error: true });
+            None
+        }
+    }
 }
 
 /// Garde la conversation sous la limite du contexte :
@@ -541,6 +605,14 @@ fn run_plan(job: &mut AgentJob, goal: String, mut steps: Vec<PlanStep>, emit: &d
         }
         report.push('\n');
     }
+    // Relecture critique de l'ensemble des modifications du plan
+    if job.review && done > 0 {
+        if let Some(findings) = review(job, emit) {
+            report.push_str(&format!(
+                "\n**Relecture automatique : points à vérifier**\n{findings}\n\nDemande-moi de les corriger si besoin.\n"
+            ));
+        }
+    }
     if done < total {
         report.push_str("\nLe plan s'est arrêté avant la fin. Tu peux corriger puis cliquer de nouveau sur « Exécuter le plan » : les étapes terminées seront sautées.");
     }
@@ -580,6 +652,7 @@ fn agent_loop(job: &mut AgentJob, defs: &Value, emit: &dyn Fn(AgentEvent), sub_s
     // fichiers modifiés depuis la dernière vérification
     let mut dirty = false;
     let mut verify_attempts = 0;
+    let mut reviewed = false;
 
     for step in 0..job.max_steps {
         if stopped(job) {
@@ -621,19 +694,33 @@ fn agent_loop(job: &mut AgentJob, defs: &Value, emit: &dyn Fn(AgentEvent), sub_s
         job.history.push(ChatMessage::Assistant { content, tool_calls: calls.clone() });
 
         if calls.is_empty() {
-            // Le modèle a fini : vérification automatique si des fichiers ont changé
-            if dirty && verify_attempts < 3 {
-                if let Some((ok, output)) = verify(job, emit) {
-                    dirty = false;
-                    verify_attempts += 1;
-                    if !ok {
-                        job.history.push(ChatMessage::User(format!(
-                            "[Vérification automatique] La commande `{}` a échoué :\n{output}\n\
-                             Corrige ces erreurs, puis termine.",
-                            job.verify.clone().unwrap_or_default()
-                        )));
-                        continue;
+            // Le modèle a fini : formatage puis vérification automatique si des fichiers ont changé
+            if dirty {
+                dirty = false;
+                format_changes(job, emit);
+                if verify_attempts < 3 {
+                    if let Some((ok, output)) = verify(job, emit) {
+                        verify_attempts += 1;
+                        if !ok {
+                            job.history.push(ChatMessage::User(format!(
+                                "[Vérification automatique] La commande `{}` a échoué :\n{output}\n\
+                                 Corrige ces erreurs, puis termine.",
+                                job.verify.clone().unwrap_or_default()
+                            )));
+                            continue;
+                        }
                     }
+                }
+            }
+            // Relecture critique (une fois par tâche, hors sous-sessions du plan)
+            if job.review && !reviewed && !sub_session && !tools::changed_files(job.turn).is_empty() {
+                reviewed = true;
+                if let Some(findings) = review(job, emit) {
+                    job.history.push(ChatMessage::User(format!(
+                        "[Relecture automatique] Un relecteur a relevé ces points sur tes modifications :\n{findings}\n\
+                         Corrige ceux qui sont de vrais problèmes (ignore les faux positifs), puis termine par un bref résumé."
+                    )));
+                    continue;
                 }
             }
             out.ended_ok = true;
@@ -689,6 +776,7 @@ fn agent_loop(job: &mut AgentJob, defs: &Value, emit: &dyn Fn(AgentEvent), sub_s
                     let failed = if dirty && verify_attempts < 3 {
                         verify_attempts += 1;
                         dirty = false;
+                        format_changes(job, emit);
                         match verify(job, emit) {
                             Some((false, o)) => Some(o),
                             _ => None,
@@ -827,6 +915,8 @@ mod tests {
             compact_only: false,
             mode: Mode::Normal,
             verify: None,
+            format: None,
+            review: false,
         };
         let events = std::sync::Mutex::new(Vec::new());
         run(job, &|e| events.lock().unwrap().push(e));
@@ -908,6 +998,8 @@ mod tests {
             compact_only: false,
             mode: Mode::Normal,
             verify: None,
+            format: None,
+            review: false,
         }
     }
 
@@ -1109,6 +1201,34 @@ mod tests {
         assert!(bodies[2].contains("Vérification automatique") && bodies[2].contains("E0425"));
         let events = events.into_inner().unwrap();
         assert!(events.iter().any(|e| matches!(e, AgentEvent::ToolStart { name, .. } if name == "verify")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn review_findings_are_sent_back_once() {
+        let (url, server) = scripted_server(vec![
+            vec![call("w1", "write_file", json!({"path": "b.txt", "content": "x"}))],
+            vec![text("Terminé.")],
+            vec![text("1. b.txt ligne 1 : division par zéro possible")],
+            vec![text("Corrigé.")],
+        ]);
+        let dir = tmp_project("review");
+        let mut job = job_with(&url, vec![ChatMessage::System("s".into()), ChatMessage::User("écris".into())], 32768);
+        job.cwd = dir.clone();
+        job.tools = true;
+        job.max_steps = 8;
+        job.turn = 991_234;
+        job.review = true;
+        job.auto_approve.store(true, Ordering::Relaxed);
+        let events = std::sync::Mutex::new(Vec::new());
+        run(job, &|e| events.lock().unwrap().push(e));
+        let bodies = server.join().unwrap();
+        assert_eq!(bodies.len(), 4, "relecture une seule fois");
+        assert!(bodies[2].contains("relecteur") && bodies[2].contains("+x"), "le relecteur reçoit le diff");
+        assert!(!bodies[2].contains("écris"), "le relecteur ne voit pas la conversation");
+        assert!(bodies[3].contains("Relecture automatique") && bodies[3].contains("division par z"));
+        let events = events.into_inner().unwrap();
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::ToolStart { name, .. } if name == "review")));
         std::fs::remove_dir_all(&dir).ok();
     }
 }

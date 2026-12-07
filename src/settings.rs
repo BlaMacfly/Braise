@@ -46,6 +46,14 @@ pub struct Settings {
     pub verify_cmds: std::collections::HashMap<String, String>,
     /// Température dans l'onglet Codage (plus basse = moins d'inventions)
     pub code_temperature: f32,
+    /// Décodage spéculatif : auto | draft | ngram | off
+    pub spec_mode: String,
+    /// Formatage automatique du code modifié (cargo fmt, prettier, black…)
+    pub format_enabled: bool,
+    /// Carte du dépôt (fichiers et fonctions) ajoutée aux instructions de l'onglet Codage
+    pub repo_map: bool,
+    /// Relecture critique des modifications en fin de tâche
+    pub review_enabled: bool,
 }
 
 impl Default for Settings {
@@ -84,6 +92,10 @@ impl Default for Settings {
             verify_enabled: true,
             verify_cmds: Default::default(),
             code_temperature: 0.3,
+            spec_mode: "auto".into(),
+            format_enabled: true,
+            repo_map: true,
+            review_enabled: true,
         }
     }
 }

@@ -21,6 +21,11 @@ Assistant IA **100 % local**, écrit en Rust (egui). Il fait tourner le modèle 
   4. À la fin, la conversation principale reçoit seulement le bilan. Si une étape échoue, le plan s'arrête ; tu corriges, puis **▶ Reprendre** saute les étapes déjà faites.
 - **Vérification automatique** : après chaque modification de code, Braise lance la compilation (`cargo check`, `tsc`, `go build`, `dotnet build`… détectée automatiquement, ou ta propre commande dans les réglages). En cas d'erreur, il renvoie l'erreur exacte au modèle pour qu'il corrige, jusqu'à 3 fois.
 - **Liste de tâches** : sur un travail en plusieurs parties, le modèle tient une liste (⬜ / ⏳ / ✅) affichée au-dessus de la zone de saisie.
+- **Formatage automatique** : le code modifié est formaté avant la vérification (`cargo fmt`, `prettier`, `ruff format`, `black`, `gofmt`, détecté automatiquement).
+- **Carte du dépôt** : la liste des fichiers de code et de leurs déclarations (fonctions, types…) est ajoutée aux instructions de l'onglet Codage, pour environ 2 000 tokens. Le modèle voit l'architecture sans lire des dizaines de fichiers.
+- **Relecture critique** : en fin de tâche, une session neuve ne reçoit que le diff et cherche les vrais bugs. S'il y en a, le modèle les corrige (une fois). En mode Plan, les points relevés figurent dans le bilan.
+- **Mentions `@fichier`** : tape `@` dans la zone de saisie. Des suggestions apparaissent (Tab choisit la première), et le fichier est joint au message.
+- **Génération accélérée (décodage spéculatif)** : Moteur & réglages → 3. Lancement → Accélération. Le mode *Brouillon* utilise le petit modèle `dspark` (0,5 Go, bouton de téléchargement) et rend souvent la génération 1,5 à 2,5× plus rapide. Le mode *Répétitions* ne demande aucun modèle en plus. Le mode *Automatique* (par défaut) choisit le brouillon s'il est installé, sinon les répétitions.
 - **Température basse pour le code** (0,3 par défaut, réglable) : un code plus prévisible et moins d'inventions.
 - **Économiser la mémoire du modèle** :
   - `/init` (onglet Codage) : Braise explore ton projet une fois et écrit `BRAISE.md` (structure, commandes, conventions). Ce résumé est relu à chaque conversation, ce qui évite de réexplorer le projet.
@@ -101,7 +106,7 @@ Réglages : modèle de reconnaissance (Small conseillé, Large v3 Turbo plus pr�
 - `src/rag.rs` : recherche sémantique (embeddings locaux, index du projet)
 - `src/update.rs` : mises à jour GitHub et installation (raccourcis)
 - `src/icon.rs` + `build.rs` : icône dessinée par le code
-- `cargo test` : 29 tests (boucle agent, mode Plan et sous-sessions, vérification automatique, compaction, sauvegarde, annulation, outils, voix, web, recherche sémantique…). `cargo test -- --ignored` lance en plus une vraie recherche web.
+- `cargo test` : 33 tests (boucle agent, mode Plan et sous-sessions, vérification automatique, compaction, sauvegarde, annulation, outils, voix, web, recherche sémantique…). `cargo test -- --ignored` lance en plus une vraie recherche web.
 
 ## Licence
 
