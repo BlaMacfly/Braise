@@ -1,5 +1,12 @@
 # Braise
 
+**🇫🇷 Français** · [🇬🇧 English](README.en.md)
+
+[![Release](https://img.shields.io/github/v/release/BlaMacfly/Braise)](https://github.com/BlaMacfly/Braise/releases/latest)
+[![Licence : MIT](https://img.shields.io/badge/licence-MIT-orange.svg)](LICENSE)
+![Plateforme](https://img.shields.io/badge/plateforme-Windows-blue)
+![Rust](https://img.shields.io/badge/fait%20en-Rust-b7410e)
+
 ![icône](assets/braise.png)
 
 Assistant IA **100 % local**, écrit en Rust (egui). Il fait tourner le modèle lui-même sur ta carte graphique : pas de LM Studio, pas de cloud.
@@ -36,13 +43,11 @@ Assistant IA **100 % local**, écrit en Rust (egui). Il fait tourner le modèle 
 
 ## Démarrage
 
-```powershell
-& "H:\Agent IA Local\target\release\braise.exe"
-```
+Télécharge `Braise-vX.Y.Z-windows-x64.zip` depuis la [dernière release](https://github.com/BlaMacfly/Braise/releases/latest), décompresse-le et lance `Braise.exe`. Windows SmartScreen peut afficher un avertissement, car l'exécutable n'est pas signé : clique sur *Informations complémentaires*, puis *Exécuter quand même*.
 
 Au premier lancement, la fenêtre **Moteur & réglages** s'ouvre :
 
-1. **Moteur llama.cpp** → *Installer* (≈ 50 Mo, version Vulkan, compatible avec ta RX 7900 XT).
+1. **Moteur llama.cpp** → *Installer* (≈ 50 Mo, version Vulkan, compatible avec les cartes AMD, NVIDIA et Intel).
 2. **Modèle** → *Télécharger* `Inkling-2-Mini-UD-Q4_K_M.gguf` (16,6 Go, tient entièrement dans les 20 Go de VRAM). Le téléchargement reprend là où il s'est arrêté si tu l'interromps. Tu peux aussi choisir un `.gguf` déjà présent sur ton PC : Braise détecte les modèles de LM Studio.
 3. Le moteur démarre tout seul. Le point vert en haut à droite indique que c'est prêt. Aux lancements suivants, il redémarre automatiquement.
 
@@ -92,6 +97,16 @@ Réglages : modèle de reconnaissance (Small conseillé, Large v3 Turbo plus pr�
 | `fetch_url` | lire une page web en texte (aussi dans l'onglet Chat) | non |
 | `semantic_search` | chercher dans le projet par le sens | non |
 | `remember` | retenir un fait dans la mémoire personnelle (les deux onglets) | non |
+
+## Compiler depuis les sources
+
+```powershell
+git clone https://github.com/BlaMacfly/Braise.git
+cd Braise
+cargo build --release
+```
+
+Il faut Rust (stable) et la chaîne de compilation MSVC.
 
 ## Code
 
