@@ -4,12 +4,12 @@
 
 [![Release](https://img.shields.io/github/v/release/BlaMacfly/Braise)](https://github.com/BlaMacfly/Braise/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-orange.svg)](LICENSE)
-![Platform](https://img.shields.io/badge/platform-Windows-blue)
+![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-blue)
 ![Rust](https://img.shields.io/badge/made%20with-Rust-b7410e)
 
 ![icon](assets/braise.png)
 
-A **100% local AI assistant** for Windows, written in Rust (egui). Braise runs the language model itself on your graphics card: no LM Studio, no cloud, no account.
+A **100% local AI assistant** for Windows and Linux, written in Rust (egui). Braise runs the language model itself on your graphics card: no LM Studio, no cloud, no account.
 
 > The interface is currently in **French**. The models understand and answer in English too.
 
@@ -54,6 +54,17 @@ A **100% local AI assistant** for Windows, written in Rust (egui). Braise runs t
    2. **Model** → *Télécharger* a GGUF model. The default is `Inkling-2-Mini-UD-Q4_K_M.gguf` (16.6 GB, fits entirely in 20 GB of VRAM). Downloads resume where they stopped. You can also pick a `.gguf` already on your PC: Braise detects LM Studio models.
    3. The engine starts by itself. The green dot at the top right means it is ready. On later launches, it restarts automatically.
 3. Optional: *Installer Braise sur ce PC* (in the settings) copies Braise to `%LOCALAPPDATA%\Programs\Braise` and adds it to the Start menu, with an optional desktop shortcut.
+
+### Linux (AppImage)
+
+Download `Braise-vX.Y.Z-x86_64.AppImage` from the [latest release](https://github.com/BlaMacfly/Braise/releases/latest), then:
+
+```bash
+chmod +x Braise-*-x86_64.AppImage
+./Braise-*-x86_64.AppImage
+```
+
+Built on Ubuntu 22.04: works on most recent distributions (glibc 2.35 or newer). It needs a Vulkan driver for GPU acceleration (Mesa RADV for AMD, the NVIDIA driver…). The built-in engine downloads the Linux Vulkan build of llama.cpp; voice mode downloads the Linux builds of whisper.cpp and Piper. In the settings, *Installer Braise sur ce PC* copies the AppImage to `~/Applications` and adds a launcher to your applications menu. Automatic updates replace the AppImage file in place.
 
 Prefer to keep LM Studio or Ollama? Choose **Serveur externe** (external server) in the settings: Braise works with any OpenAI-compatible server.
 

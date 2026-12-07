@@ -4,12 +4,12 @@
 
 [![Release](https://img.shields.io/github/v/release/BlaMacfly/Braise)](https://github.com/BlaMacfly/Braise/releases/latest)
 [![Licence : MIT](https://img.shields.io/badge/licence-MIT-orange.svg)](LICENSE)
-![Plateforme](https://img.shields.io/badge/plateforme-Windows-blue)
+![Plateforme](https://img.shields.io/badge/plateforme-Windows%20%7C%20Linux-blue)
 ![Rust](https://img.shields.io/badge/fait%20en-Rust-b7410e)
 
 ![icône](assets/braise.png)
 
-Assistant IA **100 % local**, écrit en Rust (egui). Il fait tourner le modèle lui-même sur ta carte graphique : pas de LM Studio, pas de cloud.
+Assistant IA **100 % local** pour Windows et Linux, écrit en Rust (egui). Il fait tourner le modèle lui-même sur ta carte graphique : pas de LM Studio, pas de cloud.
 
 - **Onglet Chat** : discussion libre avec le modèle (sans accès à tes fichiers).
 - **Onglet Codage** : agent de code qui lit, cherche et modifie ton projet et lance des commandes PowerShell, avec ton accord à chaque modification.
@@ -56,6 +56,17 @@ Au premier lancement, la fenêtre **Moteur & réglages** s'ouvre :
 **Mises à jour** : au démarrage, Braise vérifie s'il existe une nouvelle version sur GitHub. Si oui, une bannière propose *Mettre à jour et redémarrer*. Tout se fait automatiquement, et tes réglages, modèles et conversations sont conservés.
 
 Tout est installé dans `%LOCALAPPDATA%\Braise\` (moteur, modèles, voix). Les réglages sont dans `%APPDATA%\Braise\settings.json`.
+
+### Linux (AppImage)
+
+Télécharge `Braise-vX.Y.Z-x86_64.AppImage` depuis la [dernière release](https://github.com/BlaMacfly/Braise/releases/latest), puis :
+
+```bash
+chmod +x Braise-*-x86_64.AppImage
+./Braise-*-x86_64.AppImage
+```
+
+L'AppImage est compilée sur Ubuntu 22.04 : elle fonctionne sur la plupart des distributions récentes (glibc 2.35 ou plus). Il faut un pilote Vulkan pour l'accélération par la carte graphique (Mesa RADV pour AMD, pilote NVIDIA…). Le moteur intégré télécharge la version Linux Vulkan de llama.cpp, et le mode vocal les versions Linux de whisper.cpp et de Piper. Dans les réglages, *Installer Braise sur ce PC* copie l'AppImage dans `~/Applications` et ajoute un lanceur au menu des applications. Les mises à jour automatiques remplacent directement le fichier AppImage.
 
 Tu préfères garder LM Studio ou Ollama ? Choisis **Serveur externe** dans les réglages.
 
