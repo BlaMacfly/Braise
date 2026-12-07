@@ -339,7 +339,15 @@ impl Engine {
     }
 
     /// Lance llama-server avec le modèle choisi.
-    pub fn start(&self, model: &Path, mmproj: Option<&Path>, ctx_size: u32, gpu_layers: i32, ctx: &eframe::egui::Context) {
+    pub fn start(
+        &self,
+        model: &Path,
+        mmproj: Option<&Path>,
+        ctx_size: u32,
+        gpu_layers: i32,
+        kv_quant: bool,
+        ctx: &eframe::egui::Context,
+    ) {
         if self.is_busy() {
             return;
         }
@@ -366,7 +374,13 @@ impl Engine {
             .args(["-ngl", &gpu_layers.to_string()])
             .args(["--port", &port.to_string()])
             // Un seul slot : tout le contexte pour la conversation (sinon il est divisé entre slots parallèles)
-            .args(["-np", "1"])
+            .args(["-np", "1"]);
+        if kv_quant {
+            // Cache KV en 8 bits : ~2x moins de mémoire vidéo par token de contexte
+            // (le cache V quantifié exige la flash attention)
+            cmd.args(["-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0"]);
+        }
+        cmd
             .current_dir(exe.parent().unwrap())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

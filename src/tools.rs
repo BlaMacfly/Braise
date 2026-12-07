@@ -9,8 +9,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-const MAX_OUTPUT: usize = 30_000;
-const MAX_MATCHES: usize = 200;
+/// Taille max d'une sortie d'outil : le modèle local relit tout à chaque étape, court = plus de mémoire libre.
+const MAX_OUTPUT: usize = 12_000;
+const MAX_MATCHES: usize = 50;
 
 fn tool(name: &str, desc: &str, params: Value) -> Value {
     json!({"type": "function", "function": {"name": name, "description": desc, "parameters": params}})
@@ -159,7 +160,7 @@ fn file_definitions() -> Value {
             json!({"type": "object", "properties": {
                 "path": {"type": "string", "description": "File path, relative to the working directory or absolute"},
                 "offset": {"type": "integer", "description": "1-based line number to start from (optional)"},
-                "limit": {"type": "integer", "description": "Maximum number of lines to read (default 2000)"}
+                "limit": {"type": "integer", "description": "Maximum number of lines to read (default 400). Read big files in several parts with offset."}
             }, "required": ["path"]})),
         tool("write_file", "Create a file or completely overwrite it with new content. Parent folders are created automatically.",
             json!({"type": "object", "properties": {
@@ -252,6 +253,27 @@ fn clip(mut out: String) -> String {
     out
 }
 
+/// Garde le début et surtout la fin (là où sont les erreurs d'une compilation ou de tests).
+fn clip_head_tail(out: &str, head: usize, tail: usize) -> String {
+    if out.len() <= head + tail + 200 {
+        return out.to_string();
+    }
+    let mut h = head;
+    while !out.is_char_boundary(h) {
+        h -= 1;
+    }
+    let mut t = out.len() - tail;
+    while !out.is_char_boundary(t) {
+        t += 1;
+    }
+    let skipped = out[h..t].lines().count();
+    format!(
+        "{}\n… [{skipped} lignes du milieu omises pour économiser la mémoire] …\n{}",
+        &out[..h],
+        &out[t..]
+    )
+}
+
 fn resolve(cwd: &Path, p: &str) -> PathBuf {
     let p = p.trim();
     if p.is_empty() {
@@ -313,14 +335,18 @@ fn read_file(args: &Value, cwd: &Path) -> Result<String, String> {
         return Ok("(fichier vide)".into());
     }
     let offset = args["offset"].as_u64().unwrap_or(1).max(1) as usize;
-    let limit = args["limit"].as_u64().unwrap_or(2000).max(1) as usize;
+    let limit = args["limit"].as_u64().unwrap_or(400).clamp(1, 1000) as usize;
     let lines: Vec<&str> = text.lines().collect();
     let mut out = String::new();
     for (i, l) in lines.iter().enumerate().skip(offset - 1).take(limit) {
         out.push_str(&format!("{:>5}\t{}\n", i + 1, l.trim_end_matches('\r')));
     }
     if offset - 1 + limit < lines.len() {
-        out.push_str(&format!("… ({} lignes au total, utilise offset pour lire la suite)\n", lines.len()));
+        out.push_str(&format!(
+            "… (fichier de {} lignes ; suite avec offset={} — ne lis que les parties utiles)\n",
+            lines.len(),
+            offset + limit
+        ));
     }
     Ok(out)
 }
@@ -382,10 +408,10 @@ fn list_dir(args: &Value, cwd: &Path) -> Result<String, String> {
     let n = entries.len();
     let mut out: String = entries
         .into_iter()
-        .take(500)
+        .take(200)
         .map(|(d, name)| if d { format!("{name}/\n") } else { format!("{name}\n") })
         .collect();
-    if n > 500 {
+    if n > 200 {
         out.push_str(&format!("… ({n} entrées au total)\n"));
     }
     Ok(out)
@@ -410,7 +436,7 @@ fn find_files(args: &Value, cwd: &Path, stop: &AtomicBool) -> Result<String, Str
     let name_only = !pattern.contains('/');
     let mut found = Vec::new();
     for entry in ignore::WalkBuilder::new(&root).hidden(false).build().flatten() {
-        if stop.load(Ordering::Relaxed) || found.len() >= 500 {
+        if stop.load(Ordering::Relaxed) || found.len() >= 200 {
             break;
         }
         if !entry.file_type().is_some_and(|t| t.is_file()) {
@@ -553,12 +579,12 @@ fn run_command(args: &Value, cwd: &Path, stop: &AtomicBool) -> Result<String, St
     }
     if !stdout.trim().is_empty() {
         out.push_str("--- stdout ---\n");
-        out.push_str(stdout.trim_end());
+        out.push_str(&clip_head_tail(stdout.trim_end(), 1_500, 4_500));
         out.push('\n');
     }
     if !stderr.trim().is_empty() {
         out.push_str("--- stderr ---\n");
-        out.push_str(stderr.trim_end());
+        out.push_str(&clip_head_tail(stderr.trim_end(), 1_000, 4_000));
         out.push('\n');
     }
     if stdout.trim().is_empty() && stderr.trim().is_empty() {
@@ -600,5 +626,19 @@ mod tests {
         assert!(!chat.contains(&"semantic_search".into()) && !chat.contains(&"write_file".into()));
         let code = names(definitions(true, false, true));
         assert!(code.contains(&"semantic_search".into()) && !code.contains(&"web_search".into()));
+    }
+
+    #[test]
+    fn long_outputs_are_shortened() {
+        let long: String = (1..=3000).map(|i| format!("ligne {i}\n")).collect();
+        let c = clip_head_tail(&long, 100, 300);
+        assert!(c.len() < 700 && c.contains("omises") && c.contains("ligne 3000"), "la fin est gardée");
+        let dir = std::env::temp_dir().join(format!("braise_read_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("gros.txt"), &long).unwrap();
+        let out = execute("read_file", &json!({"path": "gros.txt"}), &dir, &AtomicBool::new(false), 1).unwrap();
+        assert!(out.contains("  400\t") && !out.contains("  401\t"), "400 lignes par défaut");
+        assert!(out.contains("offset=401"));
+        fs::remove_dir_all(&dir).ok();
     }
 }

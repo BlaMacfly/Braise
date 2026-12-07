@@ -28,7 +28,20 @@ const OK: Color32 = Color32::from_rgb(90, 200, 120);
 const ERR: Color32 = Color32::from_rgb(240, 90, 90);
 const RUN: Color32 = Color32::from_rgb(240, 190, 70);
 
-const HELP: &str = "Commandes :\n  /clear  nouvelle conversation\n  /help   cette aide\n\n\
+const INIT_PROMPT: &str = "Analyse ce projet pour créer (ou mettre à jour) le fichier BRAISE.md à sa racine. \
+Ce fichier est lu au début de chaque conversation pour que tu n'aies pas à réexplorer le projet : il doit être \
+concis (60 à 120 lignes) et factuel.\n\
+Étapes :\n\
+1. Liste la racine et les dossiers principaux ; lis le README et les fichiers de configuration (Cargo.toml, \
+package.json, pyproject.toml, *.csproj, Makefile…).\n\
+2. Repère les points d'entrée et les modules importants, en ne lisant que le début des fichiers utiles.\n\
+3. Écris BRAISE.md avec write_file, en français, avec ces sections : Présentation (2-3 phrases), Structure \
+(arborescence commentée des dossiers et fichiers clés), Commandes (installer, compiler, lancer, tester), \
+Conventions (langage, style, règles à respecter), Points d'attention.\n\
+Si BRAISE.md existe déjà, lis-le et complète-le au lieu de tout réécrire. N'invente rien : n'écris que ce que tu as vérifié. \
+Termine par un résumé d'une ligne.";
+
+const HELP: &str = "Commandes :\n  /clear    nouvelle conversation\n  /compact  résumer la conversation pour libérer la mémoire du modèle\n  /init     (onglet Codage) créer BRAISE.md, le résumé du projet lu à chaque conversation\n  /help     cette aide\n\n\
 Raccourcis : Entrée pour envoyer, Maj+Entrée pour une nouvelle ligne, Échap pour arrêter.\n\
 Pendant une demande d'autorisation : Entrée pour autoriser, Échap pour refuser.\n\
 Un fichier BRAISE.md à la racine du dossier de travail est ajouté aux instructions du modèle.";
@@ -423,6 +436,7 @@ impl BraiseApp {
             mmproj.as_deref(),
             self.settings.ctx_size,
             self.settings.gpu_layers,
+            self.settings.kv_quant,
             ctx,
         );
     }
@@ -739,9 +753,19 @@ impl BraiseApp {
             text = "Regarde les pièces jointes.".into();
         }
         self.input.clear();
+        let mut display: Option<String> = None;
         match text.as_str() {
             "/clear" => return self.new_conversation(),
             "/help" => return self.entries.push(Entry::Info(HELP.into())),
+            "/compact" => return self.compact_conversation(ctx),
+            "/init" => {
+                if self.tab != Tab::Code {
+                    self.entries.push(Entry::Error("/init s'utilise dans l'onglet Codage.".into()));
+                    return;
+                }
+                display = Some("/init : création du résumé du projet (BRAISE.md)".into());
+                text = INIT_PROMPT.into();
+            }
             _ => {}
         }
         if self.settings.integrated && self.engine.base_url().is_none() {
@@ -780,7 +804,7 @@ impl BraiseApp {
         let mut for_model = if voice { format!("{}{text}", agent::VOICE_HINT) } else { text.clone() };
         // Pièces jointes : textes intégrés au message, images envoyées au modèle (vision)
         let mut images = Vec::new();
-        let mut shown = text.clone();
+        let mut shown = display.unwrap_or_else(|| text.clone());
         for a in std::mem::take(&mut self.attachments) {
             match a.kind {
                 AttKind::Text(content) => {
@@ -815,6 +839,40 @@ impl BraiseApp {
             ctx_tokens: self.settings.ctx_size as u64,
             turn: self.turn,
             rag,
+            compact_only: false,
+        };
+        self.rx = Some(agent::spawn(job, ctx.clone()));
+    }
+
+    /// /compact : le modèle résume toute la conversation, qui est remplacée par ce résumé.
+    fn compact_conversation(&mut self, ctx: &egui::Context) {
+        if self.running() {
+            return;
+        }
+        if self.history.iter().filter(|m| m.user_text().is_some()).count() == 0 {
+            self.entries.push(Entry::Info("Rien à résumer pour l'instant.".into()));
+            return;
+        }
+        if self.settings.integrated && self.engine.base_url().is_none() {
+            self.entries.push(Entry::Error("Le moteur local n'est pas démarré.".into()));
+            return;
+        }
+        self.entries.push(Entry::Info("Résumé de la conversation en cours…".into()));
+        self.stop.store(false, Ordering::Relaxed);
+        self.turn = store::now() * 1000 + (self.turn % 1000) + 1;
+        let job = AgentJob {
+            client: self.client(),
+            history: self.history.clone(),
+            cwd: self.cwd(),
+            max_steps: 1,
+            stop: self.stop.clone(),
+            auto_approve: self.auto_approve.clone(),
+            tools: false,
+            web: false,
+            ctx_tokens: self.settings.ctx_size as u64,
+            turn: self.turn,
+            rag: false,
+            compact_only: true,
         };
         self.rx = Some(agent::spawn(job, ctx.clone()));
     }
@@ -2058,7 +2116,26 @@ impl BraiseApp {
         ui.label(RichText::new("3. Lancement").strong().color(ACCENT));
         egui::Grid::new("engine_grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
             ui.label("Contexte (tokens)");
-            ui.add(egui::DragValue::new(&mut self.settings.ctx_size).range(2048..=262144).speed(512));
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut self.settings.ctx_size).range(2048..=262144).speed(512));
+                for (label, n) in [("32k", 32768u32), ("48k", 49152), ("64k", 65536)] {
+                    if ui
+                        .selectable_label(self.settings.ctx_size == n, label)
+                        .on_hover_text("Plus de contexte = mémoire du modèle plus grande, mais plus de VRAM")
+                        .clicked()
+                    {
+                        self.settings.ctx_size = n;
+                    }
+                }
+            });
+            ui.end_row();
+            ui.label("");
+            ui.checkbox(&mut self.settings.kv_quant, "Compresser le cache (≈ 2× plus de contexte pour la même VRAM)")
+                .on_hover_text(
+                    "Cache KV en 8 bits + flash attention. Perte de qualité négligeable.\n\
+                     Avec 20 Go de VRAM, permet environ 64k tokens de contexte au lieu de 32k.\n\
+                     Si le moteur refuse de démarrer, décoche cette option.",
+                );
             ui.end_row();
             ui.label("Couches sur le GPU");
             ui.add(egui::DragValue::new(&mut self.settings.gpu_layers).range(0..=999))

@@ -55,20 +55,30 @@ pub struct AgentJob {
     pub turn: u64,
     /// Recherche sémantique disponible
     pub rag: bool,
+    /// Commande /compact : résumer la conversation sans appeler d'outil ni répondre
+    pub compact_only: bool,
 }
 
 /// Garde la conversation sous la limite du contexte :
 /// 1. raccourcit les anciennes sorties d'outils ; 2. si ça ne suffit pas, résume le début.
 fn maybe_compact(job: &mut AgentJob, last_real: Option<u64>, emit: &dyn Fn(AgentEvent)) -> bool {
-    if job.ctx_tokens == 0 {
+    compact(job, last_real, emit, false)
+}
+
+/// `force` = commande /compact : on résume toute la conversation, sans condition de seuil.
+fn compact(job: &mut AgentJob, last_real: Option<u64>, emit: &dyn Fn(AgentEvent), force: bool) -> bool {
+    if job.ctx_tokens == 0 && !force {
         return false;
     }
-    let limit = job.ctx_tokens as f64;
+    let limit = if job.ctx_tokens == 0 { 32_768.0 } else { job.ctx_tokens as f64 };
     let used = |h: &[ChatMessage]| estimate_tokens(h).max(last_real.unwrap_or(0)) as f64;
-    if used(&job.history) < limit * COMPACT_AT {
+    if !force && used(&job.history) < limit * COMPACT_AT {
         return false;
     }
     let before = estimate_tokens(&job.history);
+    if force {
+        return summarize(job, job.history.len(), before, limit, 0, emit);
+    }
 
     // 1. Raccourcir les vieilles sorties d'outils (on protège les 4 derniers messages)
     let protect = job.history.len().saturating_sub(4);
@@ -98,6 +108,11 @@ fn maybe_compact(job: &mut AgentJob, last_real: Option<u64>, emit: &dyn Fn(Agent
     let Some(cur) = job.history.iter().rposition(|m| m.user_text().is_some()) else {
         return shrunk > 0;
     };
+    summarize(job, cur, before, limit, shrunk, emit)
+}
+
+/// Résume history[1..cur] dans le prompt système et garde history[cur..] tel quel.
+fn summarize(job: &mut AgentJob, cur: usize, before: u64, limit: f64, shrunk: usize, emit: &dyn Fn(AgentEvent)) -> bool {
     if cur <= 1 {
         return shrunk > 0; // rien d'ancien à résumer (la demande en cours occupe déjà tout)
     }
@@ -153,7 +168,7 @@ fn maybe_compact(job: &mut AgentJob, last_real: Option<u64>, emit: &dyn Fn(Agent
             new.extend(job.history.drain(cur..));
             job.history = new;
             emit(AgentEvent::Compacted(format!(
-                "Mémoire presque pleine : le début de la conversation a été résumé (≈ {before} → {} tokens).",
+                "Conversation résumée pour libérer la mémoire du modèle (≈ {before} → {} tokens).",
                 estimate_tokens(&job.history)
             )));
             true
@@ -268,6 +283,13 @@ pub fn spawn(job: AgentJob, ctx: eframe::egui::Context) -> Receiver<AgentEvent> 
 }
 
 fn run(mut job: AgentJob, emit: &dyn Fn(AgentEvent)) {
+    if job.compact_only {
+        if !compact(&mut job, None, emit, true) {
+            emit(AgentEvent::Compacted("Rien à résumer pour l'instant.".into()));
+        }
+        emit(AgentEvent::Finished { history: job.history });
+        return;
+    }
     let defs = tools::definitions(job.tools, job.web, job.rag);
     let stopped = |j: &AgentJob| j.stop.load(Ordering::Relaxed);
     // Taille réelle de la dernière requête, donnée par le serveur
@@ -451,6 +473,7 @@ mod tests {
             ctx_tokens: 0,
             turn: 1,
             rag: false,
+            compact_only: false,
         };
         let events = std::sync::Mutex::new(Vec::new());
         run(job, &|e| events.lock().unwrap().push(e));
@@ -529,6 +552,7 @@ mod tests {
             ctx_tokens: ctx,
             turn: 1,
             rag: false,
+            compact_only: false,
         }
     }
 
@@ -587,5 +611,25 @@ mod tests {
     fn no_compaction_when_small() {
         let mut job = job_with("http://127.0.0.1:9/v1", vec![ChatMessage::System("s".into()), ChatMessage::User("salut".into())], 32768);
         assert!(!maybe_compact(&mut job, None, &|_| {}));
+    }
+
+    #[test]
+    fn manual_compact_summarizes_everything() {
+        let (url, server) = one_shot_server("- Résumé : on a parlé de Rust.");
+        let history = vec![
+            ChatMessage::System("Système".into()),
+            ChatMessage::User("Parle-moi de Rust".into()),
+            ChatMessage::Assistant { content: "Rust est un langage…".into(), tool_calls: vec![] },
+        ];
+        let mut job = job_with(&url, history, 32768);
+        job.compact_only = true;
+        let events = std::sync::Mutex::new(Vec::new());
+        run(job, &|e| events.lock().unwrap().push(e));
+        let sent = server.join().unwrap();
+        assert!(sent.contains("Parle-moi de Rust"));
+        let events = events.into_inner().unwrap();
+        let hist = events.iter().find_map(|e| match e { AgentEvent::Finished { history } => Some(history.clone()), _ => None }).unwrap();
+        assert_eq!(hist.len(), 1, "il ne reste que le prompt système avec le résumé");
+        assert!(matches!(&hist[0], ChatMessage::System(s) if s.contains("on a parlé de Rust")));
     }
 }

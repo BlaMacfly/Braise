@@ -14,6 +14,11 @@ Assistant IA **100 % local**, écrit en Rust (egui). Il fait tourner le modèle 
 - **Annuler les modifications** : après une réponse qui a modifié des fichiers, un encadré « ✏ fichiers modifiés » propose *↶ Annuler ces modifications*. Les fichiers reviennent exactement à leur état d'avant, et les fichiers créés sont supprimés. Les effets des commandes lancées ne sont pas annulés.
 - **Mémoire personnelle** : dis « retiens que… » et Braise s'en souvient dans toutes les conversations. Les faits sont rangés dans `%APPDATA%\Braise\memoire.md`, modifiable depuis les réglages.
 - **Recherche par le sens** (onglet Codage) : Braise retrouve le code pertinent même sans connaître les noms exacts (« où sont validées les sessions ? »). Il utilise un petit modèle d'embeddings local (Nomic, 139 Mo, ou Qwen3, 610 Mo) et un index du projet mis à jour automatiquement.
+- **Économiser la mémoire du modèle** :
+  - `/init` (onglet Codage) : Braise explore ton projet une fois et écrit `BRAISE.md` (structure, commandes, conventions). Ce résumé est relu à chaque conversation, ce qui évite de réexplorer le projet.
+  - `/compact` : résume la conversation à la demande, par exemple quand tu changes de sujet.
+  - Sorties d'outils raccourcies : lecture de fichiers par tranches de 400 lignes, et pour les commandes, seulement le début et la fin (là où sont les erreurs).
+  - Cache compressé (réglages → 3. Lancement, activé par défaut) : environ 2× plus de contexte pour la même mémoire vidéo. Boutons 32k / 48k / 64k pour régler la taille du contexte.
 - **Recherche web** (🌐) : dans les deux onglets, le modèle peut chercher sur internet (DuckDuckGo, sans clé API) et lire des pages, puis il cite ses sources. Tu peux le couper avec la case « 🌐 Recherche web » sous la zone de saisie. Le modèle reste local, mais tes recherches et les pages consultées passent par internet. Par sécurité, il ne peut pas ouvrir d'adresses de ton réseau local (localhost, 192.168.x.x…).
 
 ## Démarrage
@@ -58,7 +63,7 @@ Réglages : modèle de reconnaissance (Small conseillé, Large v3 Turbo plus pr�
 - **Dossier** (barre du haut) : le projet sur lequel Braise travaille.
 - **Entrée** envoie, **Maj+Entrée** passe à la ligne, **Échap** arrête.
 - Écrire un fichier, le modifier ou lancer une commande demande ton **autorisation** (aperçu du diff ou de la commande). Entrée pour autoriser, Échap pour refuser.
-- `/clear` démarre une nouvelle conversation, `/help` affiche l'aide.
+- `/clear` nouvelle conversation, `/compact` résumer la conversation, `/init` créer `BRAISE.md`, `/help` aide.
 - Un fichier **`BRAISE.md`** à la racine de ton projet est ajouté aux instructions du modèle.
 
 | Outil | Rôle | Autorisation |
@@ -88,7 +93,7 @@ Réglages : modèle de reconnaissance (Small conseillé, Large v3 Turbo plus pr�
 - `src/rag.rs` : recherche sémantique (embeddings locaux, index du projet)
 - `src/update.rs` : mises à jour GitHub et installation (raccourcis)
 - `src/icon.rs` + `build.rs` : icône dessinée par le code
-- `cargo test` : 23 tests (boucle agent, compaction, sauvegarde, annulation des modifications, outils, voix, web, recherche sémantique, versions…). `cargo test -- --ignored` lance en plus une vraie recherche web.
+- `cargo test` : 25 tests (boucle agent, compaction, sauvegarde, annulation des modifications, outils, voix, web, recherche sémantique, versions…). `cargo test -- --ignored` lance en plus une vraie recherche web.
 
 ## Licence
 

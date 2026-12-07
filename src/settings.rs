@@ -38,6 +38,8 @@ pub struct Settings {
     pub rag_gpu: bool,
     /// Vérifier les mises à jour au démarrage
     pub update_check: bool,
+    /// Cache KV compressé (q8_0 + flash attention) : ~2x plus de contexte pour la même VRAM
+    pub kv_quant: bool,
 }
 
 impl Default for Settings {
@@ -72,6 +74,7 @@ impl Default for Settings {
             rag_model: "nomic".into(),
             rag_gpu: false,
             update_check: true,
+            kv_quant: true,
         }
     }
 }
