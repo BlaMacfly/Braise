@@ -41,6 +41,8 @@ pub struct Engine {
     shared: Arc<Mutex<Shared>>,
     child: Arc<Mutex<Option<Child>>>,
     cancel: Arc<AtomicBool>,
+    /// Port du dernier lancement : réutilisé pour qu'une tâche en cours se reconnecte après une relance
+    last_port: Mutex<Option<u16>>,
 }
 
 pub fn data_dir() -> PathBuf {
@@ -146,6 +148,7 @@ impl Engine {
             })),
             child: Arc::new(Mutex::new(None)),
             cancel: Arc::new(AtomicBool::new(false)),
+            last_port: Mutex::new(None),
         }
     }
 
@@ -360,7 +363,14 @@ impl Engine {
                 ctx,
             );
         }
-        let port = free_port();
+        // même port qu'avant si possible (les tâches en cours retrouvent le serveur)
+        let port = self
+            .last_port
+            .lock()
+            .unwrap()
+            .filter(|p| std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok())
+            .unwrap_or_else(free_port);
+        *self.last_port.lock().unwrap() = Some(port);
         let mut cmd = Command::new(&exe);
         lib_env(&mut cmd, &exe);
         cmd.args(["-m"]).arg(model);
@@ -467,6 +477,21 @@ impl Engine {
                 }
             }
         });
+    }
+
+    /// Vérifie que le serveur tourne toujours ; sinon passe l'état en erreur. Renvoie false s'il est mort.
+    pub fn check_alive(&self) -> bool {
+        let dead = match self.child.lock().unwrap().as_mut() {
+            Some(c) => c.try_wait().ok().flatten().is_some(),
+            None => false,
+        };
+        if dead && matches!(self.state(), State::Running { .. }) {
+            self.child.lock().unwrap().take();
+            Self::log(&self.shared, "--- Le moteur s'est arrêté de façon inattendue".into());
+            self.shared.lock().unwrap().state = State::Error("Le moteur s'est arrêté de façon inattendue.".into());
+            return false;
+        }
+        !dead
     }
 
     pub fn stop(&self) {

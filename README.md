@@ -26,6 +26,12 @@ Assistant IA **100 % local** pour Windows et Linux, écrit en Rust (egui). Il fa
   2. Corrige-le en discutant si besoin, puis clique sur **▶ Exécuter le plan**.
   3. Chaque étape tourne dans une **session neuve, au contexte vide**, avec seulement le plan, `BRAISE.md` et les comptes rendus des étapes précédentes. La mémoire ne déborde plus, même sur une longue tâche.
   4. À la fin, la conversation principale reçoit seulement le bilan. Si une étape échoue, le plan s'arrête ; tu corriges, puis **▶ Reprendre** saute les étapes déjà faites.
+- **Mode Autonome** (bouton 🔁 Autonome, onglet Codage) : Braise code **sans s'arrêter** jusqu'à ce que la tâche soit finie.
+  1. **Cadrage** : au début, il pose **toutes** ses questions en une fois (objectifs, périmètre, choix techniques), chacune avec une réponse proposée. Tu réponds dans une carte, ou tu cliques sur *Laisse-le décider*.
+  2. **Travail en continu** : ensuite, il ne demande plus rien. Pas de limite d'étapes, aucune validation à donner. Il tient une liste de tâches et repart tant qu'elle n'est pas terminée. Avec 🗺 Plan, le plan s'exécute tout seul, et une étape ratée a droit à un second essai.
+  3. **Robustesse** : si le serveur du modèle coupe, Braise attend puis réessaie, et relance le moteur au besoin. Quand la mémoire est pleine, il résume la conversation et repart. Le PC ne se met pas en veille pendant le travail.
+  4. **Garde-fous** : les écritures hors du dossier du projet et les commandes dangereuses (suppressions massives, formatage, `git push --force`, scripts téléchargés et exécutés…) sont **refusées d'office**. À la fin, *Annuler ces modifications* remet tout en place si besoin.
+- **File d'attente** : pendant que Braise travaille, tape la suite et appuie sur Entrée. Tes messages sont envoyés l'un après l'autre dès qu'il a fini.
 - **Vérification automatique** : après chaque modification de code, Braise lance la compilation (`cargo check`, `tsc`, `go build`, `dotnet build`… détectée automatiquement, ou ta propre commande dans les réglages). En cas d'erreur, il renvoie l'erreur exacte au modèle pour qu'il corrige, jusqu'à 3 fois.
 - **Liste de tâches** : sur un travail en plusieurs parties, le modèle tient une liste (⬜ / ⏳ / ✅) affichée au-dessus de la zone de saisie.
 - **Formatage automatique** : le code modifié est formaté avant la vérification (`cargo fmt`, `prettier`, `ruff format`, `black`, `gofmt`, détecté automatiquement).
@@ -132,7 +138,7 @@ Il faut Rust (stable) et la chaîne de compilation MSVC.
 - `src/rag.rs` : recherche sémantique (embeddings locaux, index du projet)
 - `src/update.rs` : mises à jour GitHub et installation (raccourcis)
 - `src/icon.rs` + `build.rs` : icône dessinée par le code
-- `cargo test` : 33 tests (boucle agent, mode Plan et sous-sessions, vérification automatique, compaction, sauvegarde, annulation, outils, voix, web, recherche sémantique…). `cargo test -- --ignored` lance en plus une vraie recherche web.
+- `cargo test` : 37 tests (boucle agent, mode Plan et sous-sessions, vérification automatique, compaction, sauvegarde, annulation, outils, voix, web, recherche sémantique…). `cargo test -- --ignored` lance en plus une vraie recherche web.
 
 ## Licence
 

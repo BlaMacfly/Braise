@@ -1,6 +1,6 @@
 [package]
 name = "braise"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 description = "Braise - assistant IA 100% local (chat, code, voix, web)"
 repository = "https://github.com/BlaMacfly/Braise"

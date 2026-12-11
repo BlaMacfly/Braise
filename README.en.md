@@ -30,6 +30,12 @@ A **100% local AI assistant** for Windows and Linux, written in Rust (egui). Bra
   2. Discuss it if needed, then click **▶ Exécuter le plan**.
   3. Each step runs in a **fresh session with an empty context**, receiving only the plan, `BRAISE.md` and the reports of previous steps. Even a long task never overflows the model's memory.
   4. The main conversation only gets the final report. If a step fails, the plan stops; fix it, then **▶ Reprendre** skips the steps already done.
+- **Autonomous mode** (🔁 *Autonome* button, Coding tab): Braise codes **without stopping** until the task is done.
+  1. **Clarification first**: at the start, it asks **all** its questions at once (goals, scope, technical choices), each with a suggested answer. You answer in a card, or click *Laisse-le décider* (let it decide).
+  2. **Continuous work**: after that it never asks anything again. No step limit, no approval needed. It keeps a task list and goes on until the list is finished. With 🗺 Plan, the plan runs by itself and a failed step gets a second try.
+  3. **Resilience**: if the model server drops, Braise waits and retries, restarting the engine if needed. When the context is full, it summarizes the conversation and continues. The PC does not go to sleep while it works.
+  4. **Safety guards**: writes outside the project folder and dangerous commands (mass deletion, disk formatting, `git push --force`, downloaded scripts piped to a shell…) are **refused automatically**. At the end, *Annuler ces modifications* (undo) restores everything if needed.
+- **Message queue**: while Braise works, type your next request and press Enter. Queued messages are sent one after another when it finishes.
 - **Automatic verification**: after each code change, Braise runs the project's check (`cargo check`, `tsc`, `go build`, `dotnet build`…, auto-detected, or your own command). Errors are sent back to the model so it fixes them, up to 3 times.
 - **Auto-formatting**: changed code goes through the project's formatter (`cargo fmt`, `prettier`, `ruff`, `black`, `gofmt`) before verification.
 - **Repository map**: a compact list of code files and their declarations (functions, types…) is added to the Coding tab instructions (about 2,000 tokens), so the model sees the architecture without reading dozens of files.

@@ -28,6 +28,10 @@ pub enum AgentEvent {
     Usage { context_tokens: u64, tokens_per_sec: Option<f64> },
     /// La conversation a été raccourcie pour tenir dans le contexte
     Compacted(String),
+    /// Information sur le déroulement (nouvel essai, relance…)
+    Notice(String),
+    /// Cadrage : questions posées une seule fois au début (mode autonome) ; réponse = une par question
+    Questions { questions: Vec<Question>, reply: Sender<Vec<String>> },
     /// Liste de tâches mise à jour par le modèle (todo_write)
     Todos(Vec<TodoItem>),
     /// Plan proposé ou mis à jour
@@ -73,6 +77,63 @@ pub struct AgentJob {
     pub format: Option<String>,
     /// Relecture critique des modifications en fin de tâche
     pub review: bool,
+    /// Mode autonome : travaille sans s'arrêter (pas de limite d'étapes, actions validées
+    /// automatiquement sauf les dangereuses, reprise après erreur, relance si tâches restantes)
+    pub autonomous: bool,
+    /// Cadrage : le modèle peut poser toutes ses questions une seule fois, au tout début (ask_user)
+    pub ask_first: bool,
+}
+
+/// Une question de cadrage, avec la réponse proposée par défaut.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Question {
+    pub question: String,
+    #[serde(default)]
+    pub default: String,
+}
+
+const AUTONOMOUS_RULES: &str = "\n\n# AUTONOMOUS MODE\n\
+The user wants you to work continuously until the task is COMPLETELY done. Apart from the single ask_user call \
+allowed at the very start, never ask for confirmation or for a choice: take reasonable decisions yourself and \
+state them in one line. Keep a todo_write checklist and work through it item by item. After changes, make sure \
+the project builds and the tests pass. Only stop when everything is finished and verified. Dangerous actions and \
+writes outside the project folder are refused automatically: find another way.";
+
+const ASK_FIRST_RULES: &str = "\n\n# CLARIFY FIRST, THEN WORK\n\
+Before doing anything else, think about what is unclear or ambiguous in the request (goals, scope, features, \
+technologies, constraints, style, what \"done\" means). If something important is unclear, call ask_user ONCE \
+with ALL your questions together (at most 8, each short and concrete, each with the answer you suggest by \
+default). You may read a few files first to ask better questions. If everything is clear, do not call it. \
+After this single call you can NEVER ask anything again: decide by yourself and keep working until the end.";
+
+fn ask_user_def() -> Value {
+    json!({"type": "function", "function": {"name": "ask_user",
+        "description": "Ask the user ALL your clarifying questions at once, only at the very start of the task (single use). The user answers each one; an empty answer means: use your suggested default.",
+        "parameters": {"type": "object", "properties": {
+            "questions": {"type": "array", "items": {"type": "object", "properties": {
+                "question": {"type": "string"},
+                "default": {"type": "string", "description": "Your suggested answer if the user has no preference"}
+            }, "required": ["question", "default"]}}
+        }, "required": ["questions"]}}})
+}
+
+/// Erreur passagère du serveur du modèle (coupure, redémarrage, surcharge) : on réessaie.
+fn is_transient(e: &str) -> bool {
+    let l = e.to_lowercase();
+    ["impossible de joindre", "flux interrompu", "error sending request", "connection", "connexion", "timed out",
+     "(500", "(502", "(503", "(504", "loading model", "unavailable"]
+        .iter()
+        .any(|k| l.contains(k))
+}
+
+/// Attend `secs` secondes, en s'arrêtant tout de suite si l'utilisateur stoppe.
+fn wait_or_stop(job: &AgentJob, secs: u64) {
+    for _ in 0..secs * 4 {
+        if job.stop.load(Ordering::Relaxed) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
 }
 
 const REVIEW_PROMPT: &str = "Tu es un relecteur de code exigeant. On te donne le diff des modifications faites \
@@ -501,13 +562,41 @@ fn run(mut job: AgentJob, emit: &dyn Fn(AgentEvent)) {
         emit(AgentEvent::Finished { history: job.history });
         return;
     }
+    // Mode autonome : consignes ajoutées le temps du travail, puis retirées
+    let original_sys = match job.history.first_mut() {
+        Some(ChatMessage::System(s)) if job.autonomous || job.ask_first => {
+            let o = s.clone();
+            if job.autonomous {
+                s.push_str(AUTONOMOUS_RULES);
+            }
+            if job.ask_first {
+                s.push_str(ASK_FIRST_RULES);
+            }
+            Some(o)
+        }
+        _ => None,
+    };
+    run_mode(&mut job, emit);
+    if let (Some(o), Some(ChatMessage::System(s))) = (original_sys, job.history.first_mut()) {
+        // la compaction a pu ajouter un résumé : on le garde
+        let summary = s.find(SUMMARY_MARKER).map(|i| s[i..].to_string()).unwrap_or_default();
+        let base = o.find(SUMMARY_MARKER).map(|i| o[..i].to_string()).unwrap_or(o);
+        *s = format!("{base}{summary}");
+    }
+    emit(AgentEvent::Finished { history: job.history });
+}
+
+fn run_mode(job: &mut AgentJob, emit: &dyn Fn(AgentEvent)) {
     match std::mem::replace(&mut job.mode, Mode::Normal) {
         Mode::Normal => {
             let mut defs = tools::definitions(job.tools, job.web, job.rag);
             if job.tools {
                 push_def(&mut defs, todo_write_def());
             }
-            agent_loop(&mut job, &defs, emit, false);
+            if job.ask_first {
+                push_def(&mut defs, ask_user_def());
+            }
+            agent_loop(job, &defs, emit, false);
         }
         Mode::Plan => {
             // outils en lecture seule + plan_write
@@ -521,6 +610,9 @@ fn run(mut job: AgentJob, emit: &dyn Fn(AgentEvent)) {
                 });
             }
             push_def(&mut defs, plan_write_def());
+            if job.ask_first {
+                push_def(&mut defs, ask_user_def());
+            }
             let original = match job.history.first_mut() {
                 Some(ChatMessage::System(s)) => {
                     let o = s.clone();
@@ -529,14 +621,13 @@ fn run(mut job: AgentJob, emit: &dyn Fn(AgentEvent)) {
                 }
                 _ => None,
             };
-            agent_loop(&mut job, &defs, emit, false);
+            agent_loop(job, &defs, emit, false);
             if let (Some(o), Some(ChatMessage::System(s))) = (original, job.history.first_mut()) {
                 *s = o;
             }
         }
-        Mode::Execute { goal, steps } => run_plan(&mut job, goal, steps, emit),
+        Mode::Execute { goal, steps } => run_plan(job, goal, steps, emit),
     }
-    emit(AgentEvent::Finished { history: job.history });
 }
 
 fn push_def(defs: &mut Value, d: Value) {
@@ -570,21 +661,43 @@ fn run_plan(job: &mut AgentJob, goal: String, mut steps: Vec<PlanStep>, emit: &d
         steps[i].status = StepStatus::Doing;
         save_plan(&job.cwd, &goal, &steps);
         emit(AgentEvent::StepStart { index: i, total, title: steps[i].title.clone() });
-        job.history = vec![ChatMessage::System(sys.clone()), ChatMessage::User(step_prompt(&goal, &steps, i))];
-        let out = agent_loop(job, &defs, emit, true);
-        let stopped = job.stop.load(Ordering::Relaxed);
-        let (status, summary) = match (out.summary, out.ended_ok, stopped) {
-            (Some(s), _, _) => (StepStatus::Done, s),
-            (None, _, true) => (StepStatus::Todo, String::new()),
-            (None, true, false) => (StepStatus::Done, out.last_text.chars().take(600).collect()),
-            (None, false, false) => (StepStatus::Failed, out.last_text.chars().take(600).collect()),
+        // Une étape ratée a droit à un second essai, dans une session neuve qui connaît l'échec
+        let mut previous_failure: Option<String> = None;
+        let (status, summary) = loop {
+            let mut prompt = step_prompt(&goal, &steps, i);
+            if let Some(f) = &previous_failure {
+                prompt.push_str(&format!(
+                    "\n\n# Tentative précédente échouée\n{f}\nReprends cette étape en tenant compte de cet échec \
+                     (relis l'état actuel des fichiers : une partie a peut-être déjà été faite)."
+                ));
+            }
+            job.history = vec![ChatMessage::System(sys.clone()), ChatMessage::User(prompt)];
+            let out = agent_loop(job, &defs, emit, true);
+            let stopped = job.stop.load(Ordering::Relaxed);
+            let result = match (out.summary, out.ended_ok, stopped) {
+                (Some(s), _, _) => (StepStatus::Done, s),
+                (None, _, true) => (StepStatus::Todo, String::new()),
+                (None, true, false) => (StepStatus::Done, out.last_text.chars().take(600).collect()),
+                (None, false, false) => (StepStatus::Failed, out.last_text.chars().take(600).collect::<String>()),
+            };
+            if result.0 == StepStatus::Failed && previous_failure.is_none() && !stopped {
+                emit(AgentEvent::Notice(format!(
+                    "Étape {} non terminée : nouvel essai dans une session neuve.",
+                    i + 1
+                )));
+                previous_failure = Some(if result.1.is_empty() { "(pas de compte rendu)".into() } else { result.1 });
+                continue;
+            }
+            break result;
         };
         steps[i].status = status;
         steps[i].summary = summary.trim().to_string();
         save_plan(&job.cwd, &goal, &steps);
         emit(AgentEvent::StepDone { index: i, status, summary: steps[i].summary.clone() });
         emit(AgentEvent::PlanReady(steps.clone()));
-        if status != StepStatus::Done {
+        // Mode autonome : une étape définitivement ratée n'arrête pas le plan (sauf arrêt demandé)
+        let continue_anyway = job.autonomous && status == StepStatus::Failed;
+        if status != StepStatus::Done && !continue_anyway {
             break;
         }
     }
@@ -653,8 +766,16 @@ fn agent_loop(job: &mut AgentJob, defs: &Value, emit: &dyn Fn(AgentEvent), sub_s
     let mut dirty = false;
     let mut verify_attempts = 0;
     let mut reviewed = false;
+    // mode autonome : nouvels essais après erreur, relances, dernière liste de tâches
+    let mut transient_retries = 0usize;
+    let mut compacted_on_error = false;
+    let mut nudges = 0;
+    let mut todos: Vec<TodoItem> = Vec::new();
+    // cadrage : une seule série de questions, avant toute modification
+    let mut asked = false;
+    let max_steps = if job.autonomous { job.max_steps.max(2_000) } else { job.max_steps };
 
-    for step in 0..job.max_steps {
+    for step in 0..max_steps {
         if stopped(job) {
             break;
         }
@@ -676,10 +797,32 @@ fn agent_loop(job: &mut AgentJob, defs: &Value, emit: &dyn Fn(AgentEvent), sub_s
                     context_tokens: used,
                     tokens_per_sec: r.usage.and_then(|u| u.tokens_per_sec),
                 });
+                transient_retries = 0;
                 (r.content, r.calls)
             }
             Err(e) => {
-                let hint = if e.contains("context") || e.contains("exceed") {
+                let ctx_err = e.contains("context") || e.contains("exceed");
+                // Mémoire pleine : on résume et on reprend
+                if ctx_err && !compacted_on_error {
+                    compacted_on_error = true;
+                    emit(AgentEvent::Notice("Mémoire du modèle pleine : résumé de la conversation, puis reprise…".into()));
+                    maybe_compact(job, Some(u64::MAX / 4), emit);
+                    continue;
+                }
+                // Serveur momentanément indisponible : on attend et on réessaie
+                const WAITS: [u64; 8] = [5, 10, 20, 30, 60, 60, 60, 60];
+                let max_retries = if job.autonomous { WAITS.len() } else { 2 };
+                if !ctx_err && is_transient(&e) && transient_retries < max_retries {
+                    let wait = WAITS[transient_retries];
+                    transient_retries += 1;
+                    let short: String = e.lines().next().unwrap_or("").chars().take(120).collect();
+                    emit(AgentEvent::Notice(format!(
+                        "Le serveur du modèle ne répond pas ({short}). Nouvel essai {transient_retries}/{max_retries} dans {wait} s…"
+                    )));
+                    wait_or_stop(job, wait);
+                    continue;
+                }
+                let hint = if ctx_err {
                     "\nLa conversation dépasse la mémoire du modèle : démarre une nouvelle conversation, utilise /compact ou augmente le contexte dans les réglages."
                 } else {
                     ""
@@ -723,6 +866,25 @@ fn agent_loop(job: &mut AgentJob, defs: &Value, emit: &dyn Fn(AgentEvent), sub_s
                     continue;
                 }
             }
+            // Mode autonome : s'il reste des tâches dans sa liste, le modèle repart
+            if job.autonomous && nudges < 6 {
+                let pending: Vec<String> =
+                    todos.iter().filter(|t| t.status != "done").map(|t| format!("- {}", t.text)).collect();
+                if !pending.is_empty() {
+                    nudges += 1;
+                    emit(AgentEvent::Notice(format!(
+                        "Mode autonome : {} tâche(s) restante(s), Braise continue.",
+                        pending.len()
+                    )));
+                    job.history.push(ChatMessage::User(format!(
+                        "[Mode autonome] Ta liste contient encore des tâches non terminées :\n{}\n\
+                         Continue sans t'arrêter et sans demander de confirmation : fais-les, vérifie, \
+                         puis mets la liste à jour avec todo_write.",
+                        pending.join("\n")
+                    )));
+                    continue;
+                }
+            }
             out.ended_ok = true;
             return out;
         }
@@ -742,9 +904,42 @@ fn agent_loop(job: &mut AgentJob, defs: &Value, emit: &dyn Fn(AgentEvent), sub_s
                 Err(e) => (e, true),
                 Ok(_) if stopped(job) => ("Interrompu par l'utilisateur.".to_string(), true),
                 // Outils gérés par l'agent lui-même
+                Ok(args) if call.name == "ask_user" => {
+                    if asked || !job.ask_first || !tools::changed_files(job.turn).is_empty() {
+                        (
+                            "Les questions ne sont possibles qu'une fois, au tout début. Décide par toi-même \
+                             (choix raisonnable, annonce-le en une ligne) et continue sans t'arrêter."
+                                .into(),
+                            true,
+                        )
+                    } else {
+                        asked = true;
+                        let questions: Vec<Question> =
+                            serde_json::from_value(args["questions"].clone()).unwrap_or_default();
+                        if questions.is_empty() {
+                            ("Aucune question reçue : continue.".into(), false)
+                        } else {
+                            let (rtx, rrx) = mpsc::channel();
+                            emit(AgentEvent::Questions { questions: questions.clone(), reply: rtx });
+                            let answers = rrx.recv().unwrap_or_default();
+                            let mut txt = String::from("Réponses de l'utilisateur (vide = ta proposition par défaut) :\n");
+                            for (k, q) in questions.iter().enumerate() {
+                                let a = answers.get(k).map(|s| s.trim()).unwrap_or("");
+                                let a = if a.is_empty() { format!("(par défaut) {}", q.default) } else { a.to_string() };
+                                txt.push_str(&format!("{}. {} → {a}\n", k + 1, q.question));
+                            }
+                            txt.push_str(
+                                "\nTu as maintenant tout ce qu'il faut. Tu ne peux plus poser de question : \
+                                 travaille en continu jusqu'à ce que la tâche soit entièrement terminée et vérifiée.",
+                            );
+                            (txt, false)
+                        }
+                    }
+                }
                 Ok(args) if call.name == "todo_write" => {
                     let items: Vec<TodoItem> = serde_json::from_value(args["items"].clone()).unwrap_or_default();
                     let n = items.len();
+                    todos = items.clone();
                     emit(AgentEvent::Todos(items));
                     (format!("Liste mise à jour ({n} éléments)."), false)
                 }
@@ -796,8 +991,26 @@ fn agent_loop(job: &mut AgentJob, defs: &Value, emit: &dyn Fn(AgentEvent), sub_s
                         }
                     }
                 }
+                // Validation automatique (mode autonome ou « Tout accepter ») : garde-fous
+                Ok(args)
+                    if tools::needs_approval(&call.name)
+                        && (job.autonomous || job.auto_approve.load(Ordering::Relaxed))
+                        && tools::risky(&call.name, &args, &job.cwd).is_some() =>
+                {
+                    let why = tools::risky(&call.name, &args, &job.cwd).unwrap_or_default();
+                    (
+                        format!(
+                            "Action refusée automatiquement : {why}. Personne n'est là pour la valider. \
+                             Trouve une autre façon de faire, sans sortir du dossier du projet."
+                        ),
+                        true,
+                    )
+                }
                 Ok(args) => {
-                    let allowed = if tools::needs_approval(&call.name) && !job.auto_approve.load(Ordering::Relaxed) {
+                    let allowed = if tools::needs_approval(&call.name)
+                        && !job.autonomous
+                        && !job.auto_approve.load(Ordering::Relaxed)
+                    {
                         let (rtx, rrx) = mpsc::channel();
                         emit(AgentEvent::Permission { name: call.name.clone(), args: args.clone(), reply: rtx });
                         match rrx.recv() {
@@ -838,7 +1051,7 @@ fn agent_loop(job: &mut AgentJob, defs: &Value, emit: &dyn Fn(AgentEvent), sub_s
             return out;
         }
 
-        if step + 1 == job.max_steps {
+        if step + 1 == max_steps {
             emit(AgentEvent::Error(format!(
                 "Limite de {} étapes atteinte. Envoie « continue » pour poursuivre.",
                 job.max_steps
@@ -917,6 +1130,8 @@ mod tests {
             verify: None,
             format: None,
             review: false,
+            autonomous: false,
+            ask_first: false,
         };
         let events = std::sync::Mutex::new(Vec::new());
         run(job, &|e| events.lock().unwrap().push(e));
@@ -1000,6 +1215,8 @@ mod tests {
             verify: None,
             format: None,
             review: false,
+            autonomous: false,
+            ask_first: false,
         }
     }
 
@@ -1230,5 +1447,95 @@ mod tests {
         let events = events.into_inner().unwrap();
         assert!(events.iter().any(|e| matches!(e, AgentEvent::ToolStart { name, .. } if name == "review")));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn autonomous_asks_once_then_never_again() {
+        let qs = json!({"questions": [{"question": "Quel langage ?", "default": "Rust"}, {"question": "Avec des tests ?", "default": "oui"}]});
+        let (url, server) = scripted_server(vec![
+            vec![call("q1", "ask_user", qs.clone())],
+            vec![call("q2", "ask_user", qs)],
+            vec![text("Terminé.")],
+        ]);
+        let dir = tmp_project("ask");
+        let mut job = job_with(&url, vec![ChatMessage::System("s".into()), ChatMessage::User("fais un outil".into())], 32768);
+        job.cwd = dir.clone();
+        job.tools = true;
+        job.autonomous = true;
+        job.ask_first = true;
+        job.turn = 5_550_001; // numéro de tour propre à ce test (registre des modifications partagé)
+        let events = std::sync::Mutex::new(Vec::new());
+        run(job, &|e| {
+            if let AgentEvent::Questions { questions, reply } = &e {
+                assert_eq!(questions.len(), 2);
+                let _ = reply.send(vec!["Python".into(), String::new()]);
+            }
+            events.lock().unwrap().push(e);
+        });
+        let bodies = server.join().unwrap();
+        assert!(bodies[0].contains("CLARIFY FIRST") && bodies[0].contains("AUTONOMOUS MODE") && bodies[0].contains("ask_user"));
+        assert!(bodies[1].contains("Python") && bodies[1].contains("(par défaut) oui"), "les réponses reviennent au modèle");
+        assert!(bodies[2].contains("une fois, au tout début"), "la 2e série de questions est refusée");
+        let n_questions = events.into_inner().unwrap().iter().filter(|e| matches!(e, AgentEvent::Questions { .. })).count();
+        assert_eq!(n_questions, 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn autonomous_continues_while_todos_remain() {
+        let todos = json!({"items": [{"text": "écrire le module", "status": "done"}, {"text": "écrire les tests", "status": "pending"}]});
+        let done = json!({"items": [{"text": "écrire le module", "status": "done"}, {"text": "écrire les tests", "status": "done"}]});
+        let (url, server) = scripted_server(vec![
+            vec![call("t1", "todo_write", todos)],
+            vec![text("Voilà pour le module.")],
+            vec![call("t2", "todo_write", done)],
+            vec![text("Tout est fini.")],
+        ]);
+        let dir = tmp_project("nudge");
+        let mut job = job_with(&url, vec![ChatMessage::System("s".into()), ChatMessage::User("go".into())], 32768);
+        job.cwd = dir.clone();
+        job.tools = true;
+        job.autonomous = true;
+        let events = std::sync::Mutex::new(Vec::new());
+        run(job, &|e| events.lock().unwrap().push(e));
+        let bodies = server.join().unwrap();
+        assert_eq!(bodies.len(), 4, "relancé une fois, puis s'arrête quand tout est fait");
+        assert!(bodies[2].contains("Mode autonome") && bodies[2].contains("écrire les tests"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn autonomous_retries_after_server_error() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", l.local_addr().unwrap());
+        let h = std::thread::spawn(move || {
+            for i in 0..2 {
+                let (mut s, _) = l.accept().unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    r.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() { break; }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") { len = v.trim().parse().unwrap(); }
+                }
+                let mut body = vec![0; len];
+                r.read_exact(&mut body).unwrap();
+                if i == 0 {
+                    write!(s, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 13\r\nConnection: close\r\n\r\nLoading model").unwrap();
+                } else {
+                    let out = format!("data: {}\n\ndata: [DONE]\n\n", text("Repris !"));
+                    write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", out.len(), out).unwrap();
+                }
+            }
+        });
+        let mut job = job_with(&url, vec![ChatMessage::System("s".into()), ChatMessage::User("go".into())], 32768);
+        job.autonomous = true;
+        let events = std::sync::Mutex::new(Vec::new());
+        run(job, &|e| events.lock().unwrap().push(e));
+        h.join().unwrap();
+        let events = events.into_inner().unwrap();
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Notice(n) if n.contains("Nouvel essai"))));
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::Error(_))), "pas d'erreur finale");
     }
 }
