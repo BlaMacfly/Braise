@@ -19,7 +19,7 @@ A **100% local AI assistant** for Windows and Linux, written in Rust (egui). Bra
 - **Coding tab**: a coding agent that reads, searches and edits your project and runs PowerShell commands. It asks for your approval before each change.
 - **Voice mode** (🎤): you talk, Braise answers out loud, like ChatGPT's voice mode. Everything stays local.
 - **Saved conversations**: the side panel (💬 button) keeps all your conversations, one list per tab. Click to resume one; right-click to rename or delete it.
-- **Context gauge**: the "Mémoire" gauge shows how much of the model's context is used (real numbers from the server) and the speed in tokens/s. Around 70%, Braise shortens old tool outputs, then automatically summarizes the start of the conversation, so long sessions do not crash.
+- **Context gauge**: the "Mémoire" gauge shows how much of the model's context is used (real numbers from the server) and the speed in tokens/s. Around 65%, Braise shortens old tool outputs, then automatically summarizes the start of the conversation, so long sessions do not crash.
 - **Images (vision)**: drop a screenshot or a photo into the window, or paste it with Ctrl+V, and Braise analyzes it.
 - **Attachments**: drop text files, code or logs into the window, or use 📎 *Joindre*.
 - **Undo changes**: after an answer that modified files, a box offers *Annuler ces modifications*. Files go back to their exact previous state, and created files are removed. Effects of commands that were run are not undone.

@@ -15,7 +15,7 @@ Assistant IA **100 % local** pour Windows et Linux, écrit en Rust (egui). Il fa
 - **Onglet Codage** : agent de code qui lit, cherche et modifie ton projet et lance des commandes PowerShell, avec ton accord à chaque modification.
 - **Mode vocal** (🎤) : tu parles, Braise répond à voix haute, comme le mode vocal de ChatGPT. Tout reste local.
 - **Conversations sauvegardées** : la liste à gauche (bouton 💬 pour l'afficher ou la masquer) garde toutes tes discussions, une liste par onglet. Clique pour en reprendre une. Clic droit pour la renommer ou la supprimer. Tout est enregistré automatiquement dans `%APPDATA%\Braise\conversations\`.
-- **Mémoire du modèle** : la jauge « Mémoire » en bas à droite montre la place occupée dans le contexte, d'après les chiffres réels du serveur, ainsi que la vitesse en tokens/s. Vers 70 %, Braise raccourcit les anciennes sorties d'outils, puis résume automatiquement le début de la conversation, pour que les longues sessions ne plantent pas.
+- **Mémoire du modèle** : la jauge « Mémoire » en bas à droite montre la place occupée dans le contexte, d'après les chiffres réels du serveur, ainsi que la vitesse en tokens/s. Vers 65 %, Braise raccourcit les anciennes sorties d'outils, puis résume automatiquement le début de la conversation, pour que les longues sessions ne plantent pas.
 - **Images (vision)** : glisse une capture d'écran ou une photo dans la fenêtre, colle-la avec Ctrl+V (ou le bouton 🖼 Coller), et Braise l'analyse. Pour l'activer : Moteur & réglages → 2. Modèle → *Télécharger la vision* (610 Mo, fichier `mmproj`).
 - **Fichiers joints** : glisse des fichiers texte, de code ou des logs dans la fenêtre, ou utilise 📎 Joindre. Leur contenu est envoyé avec ton message (300 Ko max par fichier).
 - **Annuler les modifications** : après une réponse qui a modifié des fichiers, un encadré « ✏ fichiers modifiés » propose *↶ Annuler ces modifications*. Les fichiers reviennent exactement à leur état d'avant, et les fichiers créés sont supprimés. Les effets des commandes lancées ne sont pas annulés.
@@ -138,7 +138,7 @@ Il faut Rust (stable) et la chaîne de compilation MSVC.
 - `src/rag.rs` : recherche sémantique (embeddings locaux, index du projet)
 - `src/update.rs` : mises à jour GitHub et installation (raccourcis)
 - `src/icon.rs` + `build.rs` : icône dessinée par le code
-- `cargo test` : 37 tests (boucle agent, mode Plan et sous-sessions, vérification automatique, compaction, sauvegarde, annulation, outils, voix, web, recherche sémantique…). `cargo test -- --ignored` lance en plus une vraie recherche web.
+- `cargo test` : 38 tests (boucle agent, mode Plan et sous-sessions, vérification automatique, compaction, sauvegarde, annulation, outils, voix, web, recherche sémantique…). `cargo test -- --ignored` lance en plus une vraie recherche web.
 
 ## Licence
 
