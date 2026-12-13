@@ -1,5 +1,6 @@
 //! Outils que le modèle peut utiliser : lire, écrire, modifier, lister, chercher, exécuter.
 
+use crate::i18n::tr;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Read;
@@ -44,7 +45,44 @@ pub fn definitions(files: bool, web: bool, rag: bool) -> Value {
             "fact": {"type": "string", "description": "The fact to remember, one short sentence"}
         }, "required": ["fact"]}),
     ));
+    // Outils des connecteurs MCP connectés
+    all.extend(crate::mcp::tool_definitions());
     Value::Array(all)
+}
+
+/// Connecteurs MCP dont les outils passent sans demander (réglage « Autoriser sans demander »).
+static TRUSTED_MCP: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+pub fn set_trusted_mcp(servers: Vec<String>) {
+    *TRUSTED_MCP.lock().unwrap() = servers;
+}
+
+fn mcp_trusted(name: &str) -> bool {
+    crate::mcp::server_of(name).is_some_and(|s| TRUSTED_MCP.lock().unwrap().contains(&s))
+}
+
+// ------------------------------------------------------------------ journal du terminal (en direct)
+
+static TERM: std::sync::Mutex<std::collections::VecDeque<String>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+static TERM_VERSION: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Ajoute une ligne au journal du panneau Terminal (2 000 lignes gardées).
+pub fn term_push(line: String) {
+    let mut t = TERM.lock().unwrap();
+    t.push_back(line);
+    while t.len() > 2_000 {
+        t.pop_front();
+    }
+    TERM_VERSION.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn term_text() -> String {
+    TERM.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("\n")
+}
+
+pub fn term_clear() {
+    TERM.lock().unwrap().clear();
+    TERM_VERSION.fetch_add(1, Ordering::Relaxed);
 }
 
 // ------------------------------------------------------------------ garde-fous
@@ -88,6 +126,11 @@ pub fn risky(name: &str, args: &Value, cwd: &Path) -> Option<String> {
             let c = c.split_whitespace().collect::<Vec<_>>().join(" ");
             DANGEROUS.iter().find(|d| c.contains(*d)).map(|d| format!("commande jugée dangereuse (« {} »)", d.trim()))
         }
+        // Connecteur MCP : sans validation seulement s'il est marqué « de confiance »
+        n if crate::mcp::is_mcp(n) && !mcp_trusted(n) => Some(format!(
+            "le connecteur « {} » n'est pas autorisé à agir sans validation (réglages → Connecteurs)",
+            crate::mcp::server_of(n).unwrap_or_default()
+        )),
         _ => None,
     }
 }
@@ -430,7 +473,7 @@ fn file_definitions() -> Value {
 
 /// Outils qui modifient quelque chose : il faut l'accord de l'utilisateur.
 pub fn needs_approval(name: &str) -> bool {
-    matches!(name, "write_file" | "edit_file" | "run_command")
+    matches!(name, "write_file" | "edit_file" | "run_command") || (crate::mcp::is_mcp(name) && !mcp_trusted(name))
 }
 
 fn s<'a>(args: &'a Value, k: &str) -> &'a str {
@@ -440,27 +483,28 @@ fn s<'a>(args: &'a Value, k: &str) -> &'a str {
 /// Résumé court affiché dans l'interface.
 pub fn summary(name: &str, args: &Value) -> String {
     match name {
-        "read_file" => format!("Lire  {}", s(args, "path")),
-        "write_file" => format!("Écrire  {}", s(args, "path")),
-        "edit_file" => format!("Modifier  {}", s(args, "path")),
-        "list_dir" => format!("Lister  {}", or_dot(s(args, "path"))),
-        "find_files" => format!("Trouver  {}", s(args, "pattern")),
-        "search" => format!("Chercher  «{}»", s(args, "pattern")),
-        "web_search" => format!("Recherche web  «{}»", s(args, "query")),
-        "fetch_url" => format!("Lire la page  {}", truncate_chars(s(args, "url"), 100)),
-        "remember" => format!("Mémoriser  «{}»", truncate_chars(s(args, "fact"), 100)),
-        "verify" => format!("Vérification automatique  {}", truncate_chars(s(args, "command"), 100)),
-        "format" => format!("Formatage  {}", truncate_chars(s(args, "command"), 100)),
-        "review" => "Relecture critique des modifications".into(),
-        "todo_write" => "Mise à jour de la liste de tâches".into(),
-        "plan_write" => "Plan enregistré".into(),
-        "step_done" => "Étape terminée".into(),
-        "ask_user" => "Questions de cadrage".into(),
-        "semantic_search" => format!("Recherche par le sens  «{}»", s(args, "query")),
+        "read_file" => format!("{}  {}", tr("Lire"), s(args, "path")),
+        "write_file" => format!("{}  {}", tr("Écrire"), s(args, "path")),
+        "edit_file" => format!("{}  {}", tr("Modifier"), s(args, "path")),
+        "list_dir" => format!("{}  {}", tr("Lister"), or_dot(s(args, "path"))),
+        "find_files" => format!("{}  {}", tr("Trouver"), s(args, "pattern")),
+        "search" => format!("{}  «{}»", tr("Chercher"), s(args, "pattern")),
+        "web_search" => format!("{}  «{}»", tr("Recherche web"), s(args, "query")),
+        "fetch_url" => format!("{}  {}", tr("Lire la page"), truncate_chars(s(args, "url"), 100)),
+        "remember" => format!("{}  «{}»", tr("Mémoriser"), truncate_chars(s(args, "fact"), 100)),
+        "verify" => format!("{}  {}", tr("Vérification automatique"), truncate_chars(s(args, "command"), 100)),
+        "format" => format!("{}  {}", tr("Formatage"), truncate_chars(s(args, "command"), 100)),
+        "review" => tr("Relecture critique des modifications").into(),
+        "todo_write" => tr("Mise à jour de la liste de tâches").into(),
+        "plan_write" => tr("Plan enregistré").into(),
+        "step_done" => tr("Étape terminée").into(),
+        "ask_user" => tr("Questions de cadrage").into(),
+        "semantic_search" => format!("{}  «{}»", tr("Recherche par le sens"), s(args, "query")),
         "run_command" => {
             let c = s(args, "command").lines().next().unwrap_or("");
-            format!("Exécuter  {}", truncate_chars(c, 120))
+            format!("{}  {}", tr("Exécuter"), truncate_chars(c, 120))
         }
+        n if crate::mcp::is_mcp(n) => crate::mcp::tool_label(n),
         other => other.to_string(),
     }
 }
@@ -552,6 +596,7 @@ pub fn execute(name: &str, args: &Value, cwd: &Path, stop: &AtomicBool, turn: u6
             args["max_results"].as_u64().unwrap_or(5).clamp(1, 10) as usize,
         ),
         "fetch_url" => crate::web::fetch(req(args, "url")?),
+        n if crate::mcp::is_mcp(n) => crate::mcp::call(n, args),
         other => Err(format!("Outil inconnu : {other}")),
     }?;
     Ok(clip(out))
@@ -740,7 +785,7 @@ fn search(args: &Value, cwd: &Path, stop: &AtomicBool) -> Result<String, String>
     Ok(out.join("\n"))
 }
 
-fn run_command(args: &Value, cwd: &Path, stop: &AtomicBool) -> Result<String, String> {
+pub fn run_command(args: &Value, cwd: &Path, stop: &AtomicBool) -> Result<String, String> {
     let command = req(args, "command")?;
     let timeout = Duration::from_secs(args["timeout_secs"].as_u64().unwrap_or(120).clamp(1, 600));
 
@@ -771,18 +816,28 @@ fn run_command(args: &Value, cwd: &Path, stop: &AtomicBool) -> Result<String, St
     let mut child = cmd.spawn().map_err(|e| format!("Lancement impossible : {e}"))?;
     let (tx_out, rx_out) = mpsc::channel();
     let (tx_err, rx_err) = mpsc::channel();
-    let mut so = child.stdout.take().unwrap();
-    let mut se = child.stderr.take().unwrap();
-    std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = so.read_to_end(&mut b);
-        let _ = tx_out.send(b);
-    });
-    std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = se.read_to_end(&mut b);
-        let _ = tx_err.send(b);
-    });
+    let so = child.stdout.take().unwrap();
+    let se = child.stderr.take().unwrap();
+    term_push(format!("$ {command}"));
+    // Lecture ligne par ligne : la sortie apparaît en direct dans le panneau Terminal
+    fn pump(r: impl Read, tx: mpsc::Sender<Vec<u8>>) {
+        let mut reader = std::io::BufReader::new(r);
+        let mut all = Vec::new();
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            match std::io::BufRead::read_until(&mut reader, b'\n', &mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    term_push(String::from_utf8_lossy(&line).trim_end().to_string());
+                    all.extend_from_slice(&line);
+                }
+            }
+        }
+        let _ = tx.send(all);
+    }
+    std::thread::spawn(move || pump(so, tx_out));
+    std::thread::spawn(move || pump(se, tx_err));
 
     let start = Instant::now();
     let mut note = String::new();
@@ -809,6 +864,8 @@ fn run_command(args: &Value, cwd: &Path, stop: &AtomicBool) -> Result<String, St
     let stderr = String::from_utf8_lossy(&rx_err.recv_timeout(wait).unwrap_or_default()).into_owned();
 
     let code = status.and_then(|s| s.code()).map(|c| c.to_string()).unwrap_or("?".into());
+    term_push(format!("→ code de sortie {code}{}", if note.is_empty() { String::new() } else { format!(" ({note})") }));
+    term_push(String::new());
     let mut out = format!("Code de sortie : {code}\n");
     if !note.is_empty() {
         out.push_str(&note);

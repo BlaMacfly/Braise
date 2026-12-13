@@ -1,6 +1,7 @@
 //! Boucle agent : le modèle répond, demande des outils, on les exécute, on recommence.
 //! Tourne dans un thread séparé et envoie des événements à l'interface.
 
+use crate::i18n::tr;
 use crate::llm::{ChatMessage, Client, StreamEvent, estimate_tokens};
 use crate::tools;
 use serde::{Deserialize, Serialize};
@@ -287,10 +288,12 @@ fn compact(
     // 1. Raccourcir l'ancien (sorties d'outils, fichiers déjà écrits)
     let shrunk = shrink_old(job, if level == 0 { 4 } else { 2 }, if level == 0 { 400 } else { 200 });
     if size(job) < target {
-        emit(AgentEvent::Compacted(format!(
-            "Mémoire : {shrunk} anciens éléments raccourcis (≈ {before} → {} tokens).",
-            size(job) as u64
-        )));
+        emit(AgentEvent::Compacted(
+            tr("Mémoire : {n} anciens éléments raccourcis (≈ {before} → {after} tokens).")
+                .replace("{n}", &shrunk.to_string())
+                .replace("{before}", &before.to_string())
+                .replace("{after}", &(size(job) as u64).to_string()),
+        ));
         return true;
     }
 
@@ -409,15 +412,16 @@ fn summarize(job: &mut AgentJob, cut: usize, before: u64, limit: f64, shrunk: us
             }
             new.extend(job.history.drain(cut..));
             job.history = new;
-            emit(AgentEvent::Compacted(format!(
-                "Mémoire du modèle libérée : le début du travail a été résumé (≈ {before} → {} tokens).",
-                est(&job.history)
-            )));
+            emit(AgentEvent::Compacted(
+                tr("Mémoire du modèle libérée : le début du travail a été résumé (≈ {before} → {after} tokens).")
+                    .replace("{before}", &before.to_string())
+                    .replace("{after}", &est(&job.history).to_string()),
+            ));
             true
         }
         Ok(_) => shrunk > 0,
         Err(e) => {
-            emit(AgentEvent::Compacted(format!("Résumé de la conversation impossible : {e}")));
+            emit(AgentEvent::Compacted(tr("Résumé de la conversation impossible : {e}").replace("{e}", &e.to_string())));
             shrunk > 0
         }
     }
@@ -662,7 +666,7 @@ fn step_prompt(goal: &str, steps: &[PlanStep], i: usize) -> String {
 fn run(mut job: AgentJob, emit: &dyn Fn(AgentEvent)) {
     if job.compact_only {
         if !compact(&mut job, None, emit, true, 0, 0) {
-            emit(AgentEvent::Compacted("Rien à résumer pour l'instant.".into()));
+            emit(AgentEvent::Compacted(tr("Rien à résumer pour l'instant.").into()));
         }
         emit(AgentEvent::Finished { history: job.history });
         return;
@@ -708,10 +712,9 @@ fn run_mode(job: &mut AgentJob, emit: &dyn Fn(AgentEvent)) {
             let mut defs = tools::definitions(job.tools, job.web, job.rag);
             if let Value::Array(a) = &mut defs {
                 a.retain(|t| {
-                    !matches!(
-                        t["function"]["name"].as_str(),
-                        Some("write_file" | "edit_file" | "run_command" | "remember")
-                    )
+                    let n = t["function"]["name"].as_str().unwrap_or("");
+                    // lecture seule : ni écriture, ni commande, ni connecteur (qui pourrait agir)
+                    !matches!(n, "write_file" | "edit_file" | "run_command" | "remember") && !crate::mcp::is_mcp(n)
                 });
             }
             push_def(&mut defs, plan_write_def());
@@ -786,10 +789,9 @@ fn run_plan(job: &mut AgentJob, goal: String, mut steps: Vec<PlanStep>, emit: &d
                 (None, false, false) => (StepStatus::Failed, out.last_text.chars().take(600).collect::<String>()),
             };
             if result.0 == StepStatus::Failed && previous_failure.is_none() && !stopped {
-                emit(AgentEvent::Notice(format!(
-                    "Étape {} non terminée : nouvel essai dans une session neuve.",
-                    i + 1
-                )));
+                emit(AgentEvent::Notice(
+                    tr("Étape {i} non terminée : nouvel essai dans une session neuve.").replace("{i}", &(i + 1).to_string()),
+                ));
                 previous_failure = Some(if result.1.is_empty() { "(pas de compte rendu)".into() } else { result.1 });
                 continue;
             }
@@ -922,10 +924,11 @@ fn agent_loop(job: &mut AgentJob, defs: &Value, emit: &dyn Fn(AgentEvent), sub_s
                         .ok()
                         .and_then(|re| re.captures(&e))
                         .and_then(|c| c[1].parse::<u64>().ok());
-                    emit(AgentEvent::Notice(format!(
-                        "Mémoire du modèle pleine{} : résumé du travail, puis reprise… (essai {ctx_attempts}/3)",
-                        real.map(|r| format!(" ({r} tokens)")).unwrap_or_default()
-                    )));
+                    emit(AgentEvent::Notice(
+                        tr("Mémoire du modèle pleine{real} : résumé du travail, puis reprise… (essai {n}/3)")
+                            .replace("{real}", &real.map(|r| format!(" ({r} tokens)")).unwrap_or_default())
+                            .replace("{n}", &ctx_attempts.to_string()),
+                    ));
                     compact(job, real, emit, false, ctx_attempts, overhead);
                     last_real = None;
                     continue;
@@ -937,14 +940,18 @@ fn agent_loop(job: &mut AgentJob, defs: &Value, emit: &dyn Fn(AgentEvent), sub_s
                     let wait = WAITS[transient_retries];
                     transient_retries += 1;
                     let short: String = e.lines().next().unwrap_or("").chars().take(120).collect();
-                    emit(AgentEvent::Notice(format!(
-                        "Le serveur du modèle ne répond pas ({short}). Nouvel essai {transient_retries}/{max_retries} dans {wait} s…"
-                    )));
+                    emit(AgentEvent::Notice(
+                        tr("Le serveur du modèle ne répond pas ({short}). Nouvel essai {n}/{max} dans {wait} s…")
+                            .replace("{short}", &short)
+                            .replace("{n}", &transient_retries.to_string())
+                            .replace("{max}", &max_retries.to_string())
+                            .replace("{wait}", &wait.to_string()),
+                    ));
                     wait_or_stop(job, wait);
                     continue;
                 }
                 let hint = if ctx_err {
-                    "\nLa conversation dépasse la mémoire du modèle : démarre une nouvelle conversation, utilise /compact ou augmente le contexte dans les réglages."
+                    tr("\nLa conversation dépasse la mémoire du modèle : démarre une nouvelle conversation, utilise /compact ou augmente le contexte dans les réglages.")
                 } else {
                     ""
                 };
@@ -993,10 +1000,9 @@ fn agent_loop(job: &mut AgentJob, defs: &Value, emit: &dyn Fn(AgentEvent), sub_s
                     todos.iter().filter(|t| t.status != "done").map(|t| format!("- {}", t.text)).collect();
                 if !pending.is_empty() {
                     nudges += 1;
-                    emit(AgentEvent::Notice(format!(
-                        "Mode autonome : {} tâche(s) restante(s), Braise continue.",
-                        pending.len()
-                    )));
+                    emit(AgentEvent::Notice(
+                        tr("Mode autonome : {n} tâche(s) restante(s), Braise continue.").replace("{n}", &pending.len().to_string()),
+                    ));
                     job.history.push(ChatMessage::User(format!(
                         "[Mode autonome] Ta liste contient encore des tâches non terminées :\n{}\n\
                          Continue sans t'arrêter et sans demander de confirmation : fais-les, vérifie, \
@@ -1173,10 +1179,9 @@ fn agent_loop(job: &mut AgentJob, defs: &Value, emit: &dyn Fn(AgentEvent), sub_s
         }
 
         if step + 1 == max_steps {
-            emit(AgentEvent::Error(format!(
-                "Limite de {} étapes atteinte. Envoie « continue » pour poursuivre.",
-                job.max_steps
-            )));
+            emit(AgentEvent::Error(
+                tr("Limite de {n} étapes atteinte. Envoie « continue » pour poursuivre.").replace("{n}", &job.max_steps.to_string()),
+            ));
         }
     }
     out

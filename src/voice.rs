@@ -3,6 +3,7 @@
 //! réponse du modèle → découpage en phrases → Piper (synthèse) → haut-parleur.
 
 use crate::engine::{data_dir, download, extract_zip, find_file, http};
+use crate::i18n::tr;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -69,13 +70,13 @@ pub fn missing(stt: &str, voice: &str) -> Vec<&'static str> {
         m.push("whisper.cpp");
     }
     if !stt_model_path(stt).is_file() {
-        m.push("modèle de reconnaissance vocale");
+        m.push(tr("modèle de reconnaissance vocale"));
     }
     if piper_exe().is_none() {
         m.push("Piper");
     }
     if !voice_model_path(voice).is_file() || !voice_json_path(voice).is_file() {
-        m.push("voix");
+        m.push(tr("voix"));
     }
     m
 }
@@ -150,12 +151,12 @@ impl Installer {
             let res = (|| -> Result<(), String> {
                 let tmp = voice_dir().join("download");
                 if whisper_server().is_none() {
-                    set(InstallState::Busy { what: "Recherche de whisper.cpp".into(), done: 0, total: 0 });
+                    set(InstallState::Busy { what: tr("Recherche de whisper.cpp").into(), done: 0, total: 0 });
                     let releases: Value = http()
                         .get("https://api.github.com/repos/ggml-org/whisper.cpp/releases?per_page=10")
                         .send()
                         .and_then(|r| r.error_for_status())
-                        .map_err(|e| format!("GitHub injoignable : {e}"))?
+                        .map_err(|e| tr("GitHub injoignable : {e}").replace("{e}", &e.to_string()))?
                         .json()
                         .map_err(|e| e.to_string())?;
                     let wanted: &[&str] = if cfg!(windows) {
@@ -174,18 +175,18 @@ impl Installer {
                                 })
                             })
                         })
-                        .ok_or("Aucune version de whisper.cpp pour ce système trouvée")?;
+                        .ok_or(tr("Aucune version de whisper.cpp pour ce système trouvée"))?;
                     let zip = tmp.join(if url.ends_with(".tar.gz") { "whisper.tar.gz" } else { "whisper.zip" });
-                    step("Téléchargement de whisper.cpp", &url, &zip)?;
+                    step(tr("Téléchargement de whisper.cpp"), &url, &zip)?;
                     extract_zip(&zip, &whisper_dir())?;
                     let _ = fs::remove_file(&zip);
                     if whisper_server().is_none() {
-                        return Err("whisper-server absent de l'archive whisper.cpp".into());
+                        return Err(tr("whisper-server absent de l'archive whisper.cpp").into());
                     }
                 }
                 if !stt_model_path(&stt).is_file() {
                     step(
-                        "Téléchargement du modèle de reconnaissance vocale",
+                        tr("Téléchargement du modèle de reconnaissance vocale"),
                         &format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-{stt}.bin"),
                         &stt_model_path(&stt),
                     )?;
@@ -197,29 +198,29 @@ impl Installer {
                         ("piper_linux_x86_64.tar.gz", tmp.join("piper.tar.gz"))
                     };
                     step(
-                        "Téléchargement de Piper (synthèse vocale)",
+                        tr("Téléchargement de Piper (synthèse vocale)"),
                         &format!("https://github.com/rhasspy/piper/releases/download/2023.11.14-2/{asset}"),
                         &zip,
                     )?;
                     extract_zip(&zip, &piper_dir())?;
                     let _ = fs::remove_file(&zip);
                     if piper_exe().is_none() {
-                        return Err("Piper absent de l'archive".into());
+                        return Err(tr("Piper absent de l'archive").into());
                     }
                 }
                 if !voice_model_path(&voice).is_file() || !voice_json_path(&voice).is_file() {
                     // fr_FR-siwis-medium -> fr/fr_FR/siwis/medium/
                     let parts: Vec<&str> = voice.split('-').collect();
                     if parts.len() != 3 {
-                        return Err(format!("Nom de voix invalide : {voice}"));
+                        return Err(tr("Nom de voix invalide : {voice}").replace("{voice}", &voice));
                     }
                     let family = parts[0].split('_').next().unwrap_or("fr");
                     let base = format!(
                         "https://huggingface.co/rhasspy/piper-voices/resolve/main/{family}/{}/{}/{}/{voice}",
                         parts[0], parts[1], parts[2]
                     );
-                    step("Téléchargement de la voix", &format!("{base}.onnx.json"), &voice_json_path(&voice))?;
-                    step("Téléchargement de la voix", &format!("{base}.onnx"), &voice_model_path(&voice))?;
+                    step(tr("Téléchargement de la voix"), &format!("{base}.onnx.json"), &voice_json_path(&voice))?;
+                    step(tr("Téléchargement de la voix"), &format!("{base}.onnx"), &voice_model_path(&voice))?;
                 }
                 Ok(())
             })();
@@ -438,21 +439,21 @@ impl VoiceRuntime {
         let barge_in = Arc::new(AtomicBool::new(barge_in));
         let ptt = Arc::new(AtomicBool::new(push_to_talk));
         let ptt_down = Arc::new(AtomicBool::new(false));
-        let whisper_exe = whisper_server().ok_or("whisper.cpp n'est pas installé")?;
-        let piper = piper_exe().ok_or("Piper n'est pas installé")?;
+        let whisper_exe = whisper_server().ok_or(tr("whisper.cpp n'est pas installé"))?;
+        let piper = piper_exe().ok_or(tr("Piper n'est pas installé"))?;
         let stt_model = stt_model_path(stt);
         let voice_model = voice_model_path(voice);
         let voice_json: Value = fs::read_to_string(voice_json_path(voice))
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
-            .ok_or("Fichier de configuration de la voix illisible")?;
+            .ok_or(tr("Fichier de configuration de la voix illisible"))?;
         let voice_rate = voice_json["audio"]["sample_rate"].as_u64().unwrap_or(22050) as u32;
 
         let host = cpal::default_host();
-        let in_dev = host.default_input_device().ok_or("Aucun micro détecté")?;
-        let out_dev = host.default_output_device().ok_or("Aucune sortie audio détectée")?;
-        let in_cfg = in_dev.default_input_config().map_err(|e| format!("Micro : {e}"))?;
-        let out_cfg = out_dev.default_output_config().map_err(|e| format!("Haut-parleur : {e}"))?;
+        let in_dev = host.default_input_device().ok_or(tr("Aucun micro détecté"))?;
+        let out_dev = host.default_output_device().ok_or(tr("Aucune sortie audio détectée"))?;
+        let in_cfg = in_dev.default_input_config().map_err(|e| tr("Micro : {e}").replace("{e}", &e.to_string()))?;
+        let out_cfg = out_dev.default_output_config().map_err(|e| tr("Haut-parleur : {e}").replace("{e}", &e.to_string()))?;
         let out_rate = out_cfg.sample_rate();
 
         let alive = Arc::new(AtomicBool::new(true));
@@ -470,7 +471,7 @@ impl VoiceRuntime {
             F::I16 => build_input::<i16>(&in_dev, in_cfg.config(), q, l, lv),
             F::U16 => build_input::<u16>(&in_dev, in_cfg.config(), q, l, lv),
             F::I32 => build_input::<i32>(&in_dev, in_cfg.config(), q, l, lv),
-            f => Err(format!("Format de micro non géré : {f:?}")),
+            f => Err(tr("Format de micro non géré : {f}").replace("{f}", &format!("{f:?}"))),
         }?;
         let (q, lv) = (out_queue.clone(), out_level.clone());
         let output = match out_cfg.sample_format() {
@@ -478,10 +479,10 @@ impl VoiceRuntime {
             F::I16 => build_output::<i16>(&out_dev, out_cfg.config(), q, lv),
             F::U16 => build_output::<u16>(&out_dev, out_cfg.config(), q, lv),
             F::I32 => build_output::<i32>(&out_dev, out_cfg.config(), q, lv),
-            f => Err(format!("Format de sortie audio non géré : {f:?}")),
+            f => Err(tr("Format de sortie audio non géré : {f}").replace("{f}", &format!("{f:?}"))),
         }?;
-        input.play().map_err(|e| format!("Micro : {e}"))?;
-        output.play().map_err(|e| format!("Haut-parleur : {e}"))?;
+        input.play().map_err(|e| tr("Micro : {e}").replace("{e}", &e.to_string()))?;
+        output.play().map_err(|e| tr("Haut-parleur : {e}").replace("{e}", &e.to_string()))?;
 
         // Serveur whisper (garde le modèle en mémoire)
         let port = std::net::TcpListener::bind("127.0.0.1:0")
@@ -500,7 +501,7 @@ impl VoiceRuntime {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         no_window(&mut cmd);
-        let child = cmd.spawn().map_err(|e| format!("Lancement de whisper-server impossible : {e}"))?;
+        let child = cmd.spawn().map_err(|e| tr("Lancement de whisper-server impossible : {e}").replace("{e}", &e.to_string()))?;
         let whisper = Arc::new(Mutex::new(Some(child)));
 
         let (ev_tx, events) = mpsc::channel();
@@ -527,7 +528,7 @@ impl VoiceRuntime {
                         return;
                     }
                     if t0.elapsed() > Duration::from_secs(90) {
-                        let _ = ev_tx.send(VoiceEvent::Error("whisper-server ne démarre pas".into()));
+                        let _ = ev_tx.send(VoiceEvent::Error(tr("whisper-server ne démarre pas").into()));
                         return;
                     }
                     std::thread::sleep(Duration::from_millis(200));
@@ -858,8 +859,8 @@ fn transcribe(client: &reqwest::blocking::Client, port: u16, audio: &[f32]) -> R
         .multipart(form)
         .timeout(Duration::from_secs(120))
         .send()
-        .map_err(|e| format!("Transcription impossible : {e}"))?;
-    let v: Value = resp.json().map_err(|e| format!("Réponse de whisper invalide : {e}"))?;
+        .map_err(|e| tr("Transcription impossible : {e}").replace("{e}", &e.to_string()))?;
+    let v: Value = resp.json().map_err(|e| tr("Réponse de whisper invalide : {e}").replace("{e}", &e.to_string()))?;
     Ok(clean_transcript(v["text"].as_str().unwrap_or("")))
 }
 
@@ -1016,6 +1017,78 @@ pub fn speakable(s: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+// ------------------------------------------------------------------ lecture à voix haute (sans mode vocal)
+
+static SPEAK_GEN: AtomicU64 = AtomicU64::new(0);
+static SPEAKING: AtomicBool = AtomicBool::new(false);
+
+/// Une lecture « 🔊 » est-elle en cours ?
+pub fn is_speaking() -> bool {
+    SPEAKING.load(Ordering::Relaxed)
+}
+
+/// Arrête la lecture « 🔊 » en cours.
+pub fn stop_reading() {
+    SPEAK_GEN.fetch_add(1, Ordering::Relaxed);
+    SPEAKING.store(false, Ordering::Relaxed);
+}
+
+/// Lit un texte à voix haute avec Piper (le code n'est pas lu). Remplace la lecture précédente.
+pub fn speak_once(text: String, voice: &str, speed: f32) -> Result<(), String> {
+    let piper = piper_exe().ok_or(tr("Installe d'abord le mode vocal (Moteur & réglages → Mode vocal)."))?;
+    let model = voice_model_path(voice);
+    let rate = fs::read_to_string(voice_json_path(voice))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v["audio"]["sample_rate"].as_u64())
+        .ok_or(tr("Voix non installée (Moteur & réglages → Mode vocal)."))? as u32;
+    let generation = SPEAK_GEN.fetch_add(1, Ordering::Relaxed) + 1;
+    let length_scale = (1.0 / speed.clamp(0.5, 2.0)).to_string();
+    std::thread::spawn(move || {
+        SPEAKING.store(true, Ordering::Relaxed);
+        let current = || SPEAK_GEN.load(Ordering::Relaxed) == generation;
+        let _ = (|| -> Result<(), String> {
+            let host = cpal::default_host();
+            let dev = host.default_output_device().ok_or("Aucune sortie audio")?;
+            let cfg = dev.default_output_config().map_err(|e| e.to_string())?;
+            let out_rate = cfg.sample_rate();
+            let queue = Arc::new(Mutex::new(VecDeque::<f32>::new()));
+            let level = Arc::new(AtomicU32::new(0));
+            use cpal::SampleFormat as F;
+            let stream = match cfg.sample_format() {
+                F::F32 => build_output::<f32>(&dev, cfg.config(), queue.clone(), level),
+                F::I16 => build_output::<i16>(&dev, cfg.config(), queue.clone(), level),
+                F::U16 => build_output::<u16>(&dev, cfg.config(), queue.clone(), level),
+                F::I32 => build_output::<i32>(&dev, cfg.config(), queue.clone(), level),
+                f => Err(format!("Format audio non géré : {f:?}")),
+            }?;
+            stream.play().map_err(|e| e.to_string())?;
+            let mut sb = SpeechBuffer::default();
+            let mut sentences = sb.feed(&text);
+            sentences.extend(sb.flush());
+            for s in sentences {
+                if !current() {
+                    break;
+                }
+                let pcm = synth(&piper, &model, &length_scale, &s)?;
+                let mut rs = Resampler::new(rate, out_rate);
+                let mut out = Vec::with_capacity(pcm.len() * 3);
+                for x in pcm {
+                    rs.push(x, &mut out);
+                }
+                queue.lock().unwrap().extend(out);
+            }
+            while current() && !queue.lock().unwrap().is_empty() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Ok(())
+        })();
+        if current() {
+            SPEAKING.store(false, Ordering::Relaxed);
+        }
+    });
+    Ok(())
+}
 #[cfg(test)]
 mod tests {
     use super::*;

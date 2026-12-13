@@ -11,7 +11,7 @@
 
 A **100% local AI assistant** for Windows and Linux, written in Rust (egui). Braise runs the language model itself on your graphics card: no LM Studio, no cloud, no account.
 
-> The interface is currently in **French**. The models understand and answer in English too.
+> The interface is available in **English and French**: your system language is detected automatically, and you can switch it in the settings.
 
 ## Features
 
@@ -48,6 +48,23 @@ A **100% local AI assistant** for Windows and Linux, written in Rust (egui). Bra
   - `/compact`: summarizes the conversation on demand.
   - Shorter tool outputs: files are read 400 lines at a time; for commands, only the beginning and the end (where errors are) are kept.
   - Compressed KV cache (on by default): about 2× more context for the same VRAM, with 32k / 48k / 64k presets.
+- **MCP connectors**: Braise speaks the connector standard of Claude Code and Claude Desktop (Model Context Protocol). Add MCP servers (GitHub, databases, browser, documentation…) to `%APPDATA%\Braise\mcp.json`, or `.braise/mcp.json` for a project, in the same format as Claude Code:
+  ```json
+  { "mcpServers": { "memory": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-memory"] } } }
+  ```
+  Their tools are given to the model. Settings → **Connecteurs**: status of each connector, one-click add (memory, Context7, Playwright, fetch, git), and a "sans demander" (no approval) checkbox for trusted connectors. Otherwise each call asks for your approval, and is refused automatically in autonomous mode.
+- **Color themes** (🎨 button at the top right, or Settings → Theme): Braise (dark), Light, Tokyo Night, Dracula, Nord, Gruvbox, Catppuccin Mocha and Solarized Light.
+- **Project panel** (🗂 Project button at the top, Coding tab), with four tabs:
+  - **Changes**: files changed since the last Git commit, each with a colored diff. The ↶ button reverts one file. Commit everything with a message Braise writes for you (✨).
+  - **Checkpoints**: before every coding task, Braise takes a Git snapshot of the whole folder (untracked files included) without touching your branches or index. The timeline lets you **restore** any checkpoint; the current state is saved first, so you can always go back. If the folder is not a Git repository, a button offers to initialize one.
+  - **Files**: the project tree, a filter, and a preview with syntax highlighting and line numbers. *@ Mention* attaches the file to your next message.
+  - **Terminal**: live output of the commands Braise runs, plus a line to run your own commands in the project folder.
+  - **Problems**: runs the project check (`cargo check`, `tsc`…) and lists errors and warnings. Click one to open the file at the right line, or click *🔧 Ask Braise to fix*.
+- **Test my setup** (Engine & settings): measures speed (tokens/s) and time to first word, checks that the model can call tools (essential for coding), checks the server's real context size and how many layers are on the GPU, then gives advice.
+- **Read aloud** (🔊 under each answer): Braise reads the answer with the voice-mode voice, without entering voice mode. Code is not read.
+- **Search your conversations** (🔍 field at the top of the list): searches titles and messages across all your Chat and Coding conversations. Right-click a conversation to **export** it as Markdown or as a web page you can print to PDF.
+- **Notifications**: when a task longer than 30 seconds finishes while Braise is in the background, a Windows notification tells you.
+- **Custom commands**: a `.braise/commandes/review.md` file in your project (or in `%APPDATA%\Braise\commandes\` for all projects) becomes the `/review` command. Its content is sent to the model; `$ARGUMENTS` is replaced with what you type after the command. `/help` lists your commands.
 - **Web search** (🌐): in both tabs, the model can search the web (DuckDuckGo, no API key) and read pages, then cite its sources. You can turn it off with the 🌐 checkbox. The model stays local, but your searches and the pages read go through the internet. For safety, it cannot open addresses on your local network.
 - **Automatic updates**: on startup, Braise checks GitHub for a new version and offers to update and restart in one click. Your settings, models and conversations are kept.
 
@@ -90,7 +107,7 @@ Two listening modes: **automatic** (Braise detects when you speak) or **push-to-
 
 - Enter sends, Shift+Enter adds a line, Esc stops.
 - Writing or editing a file and running a command require your **approval** (with a preview of the diff or command).
-- Commands: `/clear` new conversation, `/compact` summarize, `/init` create `BRAISE.md`, `/help` help.
+- Commands: `/clear` new conversation, `/compact` summarize, `/init` create `BRAISE.md`, `/help` help (also lists your custom commands).
 - A `BRAISE.md` file at the root of your project is added to the model's instructions.
 
 | Tool | Purpose | Approval |
@@ -128,6 +145,12 @@ Code layout:
 - `src/rag.rs`: semantic search (local embeddings, project index)
 - `src/web.rs`: DuckDuckGo search and page reading
 - `src/store.rs`: saved conversations
+- `src/mcp.rs` : connecteurs MCP (client stdio)
+- `src/theme.rs`: color themes
+- `src/i18n.rs`: interface language (English / French)
+- `src/workspace.rs`: Project panel (changes, files, terminal, problems)
+- `src/git.rs`: checkpoints, restore, diff and commit
+- `src/diag.rs`: "Test my setup"
 - `src/update.rs`: GitHub updates and installation
 - `src/icon.rs` + `build.rs`: icon drawn by code
 

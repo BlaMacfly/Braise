@@ -54,6 +54,20 @@ pub struct Settings {
     pub repo_map: bool,
     /// Relecture critique des modifications en fin de tâche
     pub review_enabled: bool,
+    /// Connecteurs MCP activés
+    pub mcp_enabled: bool,
+    /// Connecteurs MCP autorisés à agir sans validation
+    pub mcp_trusted: Vec<String>,
+    /// Thème de couleur de l'interface (clé de theme::THEMES)
+    pub theme: String,
+    /// Point de sauvegarde Git automatique avant chaque tâche de codage
+    pub git_checkpoints: bool,
+    /// Notification système quand une longue tâche se termine
+    pub notify: bool,
+    /// Langue de l'interface : auto, fr, en
+    pub lang: String,
+    /// Panneau de droite (Modifications / Fichiers / Terminal / Problèmes) affiché
+    pub show_workspace: bool,
 }
 
 impl Default for Settings {
@@ -96,6 +110,13 @@ impl Default for Settings {
             format_enabled: true,
             repo_map: true,
             review_enabled: true,
+            mcp_enabled: true,
+            mcp_trusted: Vec::new(),
+            theme: "braise".into(),
+            git_checkpoints: true,
+            notify: true,
+            lang: "auto".into(),
+            show_workspace: false,
         }
     }
 }

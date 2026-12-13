@@ -1,6 +1,7 @@
 //! Mises à jour (releases GitHub) et installation sur le PC (raccourcis menu Démarrer / Bureau).
 
 use crate::engine::{data_dir, download, extract_zip, find_file, http};
+use crate::i18n::tr;
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -40,7 +41,7 @@ pub fn check() -> Result<Option<Release>, String> {
         .timeout(std::time::Duration::from_secs(15))
         .send()
         .and_then(|r| r.error_for_status())
-        .map_err(|e| format!("Vérification des mises à jour impossible : {e}"))?
+        .map_err(|e| tr("Vérification des mises à jour impossible : {e}").replace("{e}", &e.to_string()))?
         .json()
         .map_err(|e| e.to_string())?;
     let tag = v["tag_name"].as_str().unwrap_or("").to_string();
@@ -55,7 +56,7 @@ pub fn check() -> Result<Option<Release>, String> {
             let n = a["name"].as_str()?;
             n.ends_with(ASSET_SUFFIX).then(|| a["browser_download_url"].as_str().map(String::from))?
         })
-        .ok_or("La nouvelle version n'a pas de fichier pour ce système")?;
+        .ok_or(tr("La nouvelle version n'a pas de fichier pour ce système"))?;
     Ok(Some(Release {
         version: tag.trim_start_matches('v').to_string(),
         zip_url,
@@ -82,11 +83,11 @@ pub fn install(rel: &Release, cancel: &AtomicBool, progress: &mut dyn FnMut(u64,
     use std::os::unix::fs::PermissionsExt;
     let target = std::env::var_os("APPIMAGE")
         .map(PathBuf::from)
-        .ok_or("La mise à jour automatique ne fonctionne que depuis l'AppImage. Télécharge la nouvelle version sur GitHub.")?;
+        .ok_or(tr("La mise à jour automatique ne fonctionne que depuis l'AppImage. Télécharge la nouvelle version sur GitHub."))?;
     let tmp = target.with_extension("new");
     download(&rel.zip_url, &tmp, cancel, progress)?;
     fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, &target).map_err(|e| format!("Remplacement impossible : {e}"))?;
+    fs::rename(&tmp, &target).map_err(|e| tr("Remplacement impossible : {e}").replace("{e}", &e.to_string()))?;
     Ok(target)
 }
 
@@ -100,15 +101,15 @@ pub fn install(rel: &Release, cancel: &AtomicBool, progress: &mut dyn FnMut(u64,
     download(&rel.zip_url, &zip, cancel, progress)?;
     let unpacked = dir.join("unpacked");
     extract_zip(&zip, &unpacked)?;
-    let new_exe = find_file(&unpacked, "Braise.exe").ok_or("Braise.exe absent de la mise à jour")?;
+    let new_exe = find_file(&unpacked, "Braise.exe").ok_or(tr("Braise.exe absent de la mise à jour"))?;
 
     let current = std::env::current_exe().map_err(|e| e.to_string())?;
     let old = old_exe(&current);
     let _ = fs::remove_file(&old);
-    fs::rename(&current, &old).map_err(|e| format!("Remplacement impossible : {e}"))?;
+    fs::rename(&current, &old).map_err(|e| tr("Remplacement impossible : {e}").replace("{e}", &e.to_string()))?;
     if let Err(e) = fs::copy(&new_exe, &current) {
         let _ = fs::rename(&old, &current); // on remet l'ancienne version
-        return Err(format!("Copie de la nouvelle version impossible : {e}"));
+        return Err(tr("Copie de la nouvelle version impossible : {e}").replace("{e}", &e.to_string()));
     }
     let _ = fs::remove_dir_all(&dir);
     Ok(current)
@@ -173,7 +174,7 @@ fn create_link(link: &Path, target: &Path) -> Result<(), String> {
     if out.status.success() && link.is_file() {
         Ok(())
     } else {
-        Err(format!("Création du raccourci impossible : {}", String::from_utf8_lossy(&out.stderr)))
+        Err(tr("Création du raccourci impossible : {e}").replace("{e}", &String::from_utf8_lossy(&out.stderr)))
     }
 }
 
@@ -207,7 +208,7 @@ fn create_link(link: &Path, target: &Path) -> Result<(), String> {
     if let Some(d) = link.parent() {
         fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
-    fs::write(link, entry).map_err(|e| format!("Création du lanceur impossible : {e}"))?;
+    fs::write(link, entry).map_err(|e| tr("Création du lanceur impossible : {e}").replace("{e}", &e.to_string()))?;
     let _ = fs::set_permissions(link, fs::Permissions::from_mode(0o755));
     Ok(())
 }
@@ -224,7 +225,7 @@ pub fn install_on_pc(desktop: bool) -> Result<PathBuf, String> {
     let same = current.canonicalize().ok() == target.canonicalize().ok();
     if !same {
         fs::create_dir_all(install_dir()).map_err(|e| e.to_string())?;
-        fs::copy(&current, &target).map_err(|e| format!("Copie impossible (Braise installé est-il ouvert ?) : {e}"))?;
+        fs::copy(&current, &target).map_err(|e| tr("Copie impossible (Braise installé est-il ouvert ?) : {e}").replace("{e}", &e.to_string()))?;
         #[cfg(not(windows))]
         {
             use std::os::unix::fs::PermissionsExt;

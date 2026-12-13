@@ -45,6 +45,24 @@ Assistant IA **100 % local** pour Windows et Linux, écrit en Rust (egui). Il fa
   - `/compact` : résume la conversation à la demande, par exemple quand tu changes de sujet.
   - Sorties d'outils raccourcies : lecture de fichiers par tranches de 400 lignes, et pour les commandes, seulement le début et la fin (là où sont les erreurs).
   - Cache compressé (réglages → 3. Lancement, activé par défaut) : environ 2× plus de contexte pour la même mémoire vidéo. Boutons 32k / 48k / 64k pour régler la taille du contexte.
+- **Connecteurs MCP** : Braise utilise le standard de connecteurs de Claude Code et Claude Desktop (Model Context Protocol). Ajoute des serveurs MCP (GitHub, bases de données, navigateur, documentation…) dans `%APPDATA%\Braise\mcp.json` ou dans `.braise/mcp.json` pour un projet, au même format que Claude Code :
+  ```json
+  { "mcpServers": { "memoire": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-memory"] } } }
+  ```
+  Leurs outils sont donnés au modèle. Réglages → **Connecteurs** : état de chaque connecteur, ajout en un clic (mémoire, Context7, Playwright, fetch, git), et case « sans demander » pour les connecteurs de confiance. Sinon, chaque appel demande ta validation, et il est refusé d'office en mode Autonome.
+- **Thèmes de couleur** (bouton 🎨 en haut à droite, ou Réglages → Thème) : Braise (sombre), Clair, Tokyo Night, Dracula, Nord, Gruvbox, Catppuccin Mocha et Solarized clair.
+- **Interface en français ou en anglais** : la langue du système est détectée automatiquement, et tu peux la changer dans les réglages.
+- **Panneau Projet** (bouton 🗂 Projet en haut, onglet Codage), quatre onglets :
+  - **Modifications** : les fichiers modifiés depuis le dernier commit Git, avec le diff coloré de chacun. Le bouton ↶ annule les changements d'un fichier. Tu peux commiter tout, avec un message que Braise rédige pour toi (✨).
+  - **Points de sauvegarde** : avant chaque tâche de codage, Braise prend une sauvegarde Git de tout le dossier (fichiers non suivis compris), sans toucher à tes branches ni à ton index. La chronologie permet de **restaurer** n'importe quel point ; l'état actuel est sauvegardé d'abord, donc on peut toujours revenir. Si le dossier n'est pas un dépôt Git, un bouton propose de l'initialiser.
+  - **Fichiers** : l'arborescence du projet, un filtre, et un aperçu avec coloration syntaxique et numéros de ligne. *@ Mentionner* joint le fichier au prochain message.
+  - **Terminal** : la sortie des commandes lancées par Braise, en direct, et une ligne pour lancer tes propres commandes dans le dossier du projet.
+  - **Problèmes** : lance la vérification du projet (`cargo check`, `tsc`…) et liste les erreurs et avertissements. Clique sur un problème pour ouvrir le fichier à la bonne ligne, ou sur *🔧 Demander à Braise de corriger*.
+- **Tester mon installation** (Moteur & réglages) : mesure la vitesse (tokens/s) et le délai avant le premier mot, vérifie que le modèle sait utiliser les outils (indispensable pour coder), contrôle le contexte réel du serveur et le nombre de couches chargées sur la carte graphique, puis donne des conseils.
+- **Lire à voix haute** (🔊 sous chaque réponse) : Braise lit la réponse avec la voix du mode vocal, sans passer en mode vocal. Le code n'est pas lu.
+- **Rechercher dans les conversations** (champ 🔍 en haut de la liste) : cherche dans les titres et les messages de toutes tes conversations, Chat et Codage. Clic droit sur une conversation pour l'**exporter** en Markdown ou en page web, à imprimer en PDF depuis le navigateur.
+- **Notifications** : quand une tâche de plus de 30 secondes se termine et que la fenêtre de Braise est en arrière-plan, une notification Windows te prévient.
+- **Commandes personnalisées** : un fichier `.braise/commandes/revue.md` dans ton projet (ou `%APPDATA%\Braise\commandes\` pour tous les projets) devient la commande `/revue`. Son contenu est envoyé au modèle ; `$ARGUMENTS` est remplacé par ce que tu tapes après la commande. `/help` liste tes commandes.
 - **Recherche web** (🌐) : dans les deux onglets, le modèle peut chercher sur internet (DuckDuckGo, sans clé API) et lire des pages, puis il cite ses sources. Tu peux le couper avec la case « 🌐 Recherche web » sous la zone de saisie. Le modèle reste local, mais tes recherches et les pages consultées passent par internet. Par sécurité, il ne peut pas ouvrir d'adresses de ton réseau local (localhost, 192.168.x.x…).
 
 ## Démarrage
@@ -98,7 +116,7 @@ Réglages : modèle de reconnaissance (Small conseillé, Large v3 Turbo plus pr�
 - **Dossier** (barre du haut) : le projet sur lequel Braise travaille.
 - **Entrée** envoie, **Maj+Entrée** passe à la ligne, **Échap** arrête.
 - Écrire un fichier, le modifier ou lancer une commande demande ton **autorisation** (aperçu du diff ou de la commande). Entrée pour autoriser, Échap pour refuser.
-- `/clear` nouvelle conversation, `/compact` résumer la conversation, `/init` créer `BRAISE.md`, `/help` aide.
+- `/clear` nouvelle conversation, `/compact` résumer la conversation, `/init` créer `BRAISE.md`, `/help` aide (avec la liste de tes commandes personnalisées).
 - Un fichier **`BRAISE.md`** à la racine de ton projet est ajouté aux instructions du modèle.
 
 | Outil | Rôle | Autorisation |
@@ -136,9 +154,15 @@ Il faut Rust (stable) et la chaîne de compilation MSVC.
 - `src/web.rs` : recherche DuckDuckGo et lecture de pages (HTML → texte)
 - `src/store.rs` : sauvegarde des conversations
 - `src/rag.rs` : recherche sémantique (embeddings locaux, index du projet)
+- `src/mcp.rs` : connecteurs MCP (client stdio)
+- `src/theme.rs` : thèmes de couleur
+- `src/i18n.rs` : langue de l'interface (français / anglais)
+- `src/workspace.rs` : panneau Projet (modifications, fichiers, terminal, problèmes)
+- `src/git.rs` : points de sauvegarde, restauration, diff et commit
+- `src/diag.rs` : « Tester mon installation »
 - `src/update.rs` : mises à jour GitHub et installation (raccourcis)
 - `src/icon.rs` + `build.rs` : icône dessinée par le code
-- `cargo test` : 38 tests (boucle agent, mode Plan et sous-sessions, vérification automatique, compaction, sauvegarde, annulation, outils, voix, web, recherche sémantique…). `cargo test -- --ignored` lance en plus une vraie recherche web.
+- `cargo test` : 48 tests (boucle agent, mode Plan et sous-sessions, vérification automatique, compaction, sauvegarde, annulation, points de sauvegarde Git, outils, voix, web, recherche sémantique, traductions…). `cargo test -- --ignored` lance en plus une vraie recherche web.
 
 ## Licence
 

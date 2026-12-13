@@ -6,7 +6,9 @@ use crate::llm::{ChatMessage, Client};
 use crate::settings::Settings;
 use crate::voice::{self, Phase, VoiceEvent, VoiceRuntime};
 use crate::update::{self, Release};
-use crate::{icon, llm, rag, store, tools};
+use crate::theme::{self, p as pal};
+use crate::{diag, git, i18n, icon, llm, mcp, rag, store, tools, workspace};
+use crate::i18n::tr;
 use serde::{Deserialize, Serialize};
 use eframe::egui::{
     self, Color32, FontId, Key, Modifiers, RichText, ScrollArea, Stroke, TextEdit, TextFormat,
@@ -18,15 +20,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 
-const ACCENT: Color32 = Color32::from_rgb(255, 140, 50);
-const BG: Color32 = Color32::from_rgb(22, 23, 28);
-const BG_DEEP: Color32 = Color32::from_rgb(15, 16, 20);
-const USER_BG: Color32 = Color32::from_rgb(36, 38, 46);
-const TEXT: Color32 = Color32::from_rgb(222, 224, 230);
-const WEAK: Color32 = Color32::from_rgb(140, 144, 156);
-const OK: Color32 = Color32::from_rgb(90, 200, 120);
-const ERR: Color32 = Color32::from_rgb(240, 90, 90);
-const RUN: Color32 = Color32::from_rgb(240, 190, 70);
 
 const INIT_PROMPT: &str = "Analyse ce projet pour créer (ou mettre à jour) le fichier BRAISE.md à sa racine. \
 Ce fichier est lu au début de chaque conversation pour que tu n'aies pas à réexplorer le projet : il doit être \
@@ -41,7 +34,16 @@ Conventions (langage, style, règles à respecter), Points d'attention.\n\
 Si BRAISE.md existe déjà, lis-le et complète-le au lieu de tout réécrire. N'invente rien : n'écris que ce que tu as vérifié. \
 Termine par un résumé d'une ligne.";
 
-const HELP: &str = "Commandes :\n  /clear    nouvelle conversation\n  /compact  résumer la conversation pour libérer la mémoire du modèle\n  /init     (onglet Codage) créer BRAISE.md, le résumé du projet lu à chaque conversation\n  /help     cette aide\n\n\
+fn help() -> &'static str {
+    i18n::pick(HELP_FR, HELP_EN)
+}
+
+const HELP_EN: &str = "Commands:\n  /clear    new conversation\n  /compact  summarize the conversation to free the model's memory\n  /init     (Coding tab) create BRAISE.md, the project summary read at every conversation\n  /help     this help\n\n\
+Shortcuts: Enter to send, Shift+Enter for a new line, Esc to stop.\n\
+During a permission request: Enter to allow, Esc to deny.\n\
+A BRAISE.md file at the root of the working folder is added to the model's instructions.";
+
+const HELP_FR: &str = "Commandes :\n  /clear    nouvelle conversation\n  /compact  résumer la conversation pour libérer la mémoire du modèle\n  /init     (onglet Codage) créer BRAISE.md, le résumé du projet lu à chaque conversation\n  /help     cette aide\n\n\
 Raccourcis : Entrée pour envoyer, Maj+Entrée pour une nouvelle ligne, Échap pour arrêter.\n\
 Pendant une demande d'autorisation : Entrée pour autoriser, Échap pour refuser.\n\
 Un fichier BRAISE.md à la racine du dossier de travail est ajouté aux instructions du modèle.";
@@ -71,6 +73,113 @@ struct Attachment {
 
 const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "bmp"];
 
+/// Pastille de la barre d'outils : icône + texte sur un fond arrondi, toutes de la même hauteur.
+/// `on` : Some(état) pour un interrupteur (actif = teinté de la couleur du thème), None pour un bouton.
+/// `danger` : interrupteur risqué, teinté en orange d'alerte quand il est actif.
+fn pill(ui: &mut egui::Ui, icon: &str, label: &str, on: Option<bool>, danger: bool, enabled: bool) -> egui::Response {
+    let p = pal();
+    let active = on == Some(true);
+    let galley = ui.painter().layout_no_wrap(
+        format!("{icon}  {label}"),
+        FontId::proportional(13.5),
+        Color32::PLACEHOLDER,
+    );
+    let size = egui::vec2(galley.size().x + 22.0, 26.0);
+    let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    let hovered = enabled && resp.hovered();
+    let tint = if danger { p.run } else { p.accent };
+    let (fill, stroke, text) = if !enabled {
+        (p.card, p.track, p.weak)
+    } else if active {
+        (
+            tint.gamma_multiply(if hovered { 0.32 } else { 0.22 }),
+            tint,
+            if p.dark { theme::strong() } else { p.text },
+        )
+    } else {
+        (if hovered { p.hover } else { p.card }, if hovered { p.weak } else { p.track }, p.text)
+    };
+    let painter = ui.painter();
+    painter.rect(rect, 13.0, fill, Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
+    let pos = rect.center() - galley.size() / 2.0;
+    painter.galley(pos, galley, text);
+    if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp }
+}
+
+/// Exporte une conversation (Markdown ou HTML) là où l'utilisateur le choisit.
+fn export_conversation(id: &str, html: bool) {
+    let res = if html { store::to_html(id) } else { store::to_markdown(id) };
+    let Ok((title, content)) = res else { return };
+    let safe: String = title
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' { c } else { '_' })
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(60)
+        .collect();
+    let (ext, label) = if html { ("html", tr("Page web")) } else { ("md", "Markdown") };
+    if let Some(path) = rfd::FileDialog::new()
+        .set_file_name(format!("{}.{ext}", if safe.is_empty() { "conversation" } else { &safe }))
+        .add_filter(label, &[ext])
+        .save_file()
+    {
+        if std::fs::write(&path, content).is_ok() && html {
+            workspace::open_external(&path);
+        }
+    }
+}
+
+/// Notification du système (Windows : centre de notifications ; Linux : libnotify).
+fn notify(title: &str, body: &str) {
+    let (title, body) = (title.to_string(), body.to_string());
+    std::thread::spawn(move || {
+        let _ = notify_rust::Notification::new().summary(&title).body(&body).appname("Braise").show();
+    });
+}
+
+/// Dossiers des commandes personnalisées : celui du projet d'abord, puis le global.
+fn command_dirs(cwd: &std::path::Path) -> Vec<PathBuf> {
+    let mut v = vec![cwd.join(".braise").join("commandes")];
+    if let Some(d) = dirs::config_dir() {
+        v.push(d.join("Braise").join("commandes"));
+    }
+    v
+}
+
+/// Contenu de la commande personnalisée /nom, s'il existe.
+fn custom_command(cwd: &std::path::Path, name: &str) -> Option<String> {
+    if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_') {
+        return None;
+    }
+    command_dirs(cwd)
+        .into_iter()
+        .find_map(|d| std::fs::read_to_string(d.join(format!("{name}.md"))).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Liste des commandes personnalisées (nom, première ligne).
+fn custom_commands(cwd: &std::path::Path) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for d in command_dirs(cwd) {
+        for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.extension().is_some_and(|x| x == "md") {
+                let name = p.file_stem().unwrap().to_string_lossy().to_string();
+                if !out.iter().any(|(n, _)| *n == name) {
+                    let first = std::fs::read_to_string(&p).unwrap_or_default();
+                    let first: String = first.lines().find(|l| !l.trim().is_empty()).unwrap_or("").chars().take(70).collect();
+                    out.push((name, first));
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 /// Empêche (ou ré-autorise) la mise en veille de Windows pendant que Braise travaille.
 fn keep_awake(on: bool) {
     #[cfg(windows)]
@@ -95,7 +204,7 @@ fn attachment_from_path(path: &std::path::Path) -> Result<Attachment, String> {
     let size = std::fs::metadata(path).map(|m| m.len()).map_err(|e| format!("{name} : {e}"))?;
     if IMAGE_EXTS.contains(&ext.as_str()) {
         if size > 20_000_000 {
-            return Err(format!("{name} : image trop grande (20 Mo max)"));
+            return Err(tr("{name} : image trop grande (20 Mo max)").replace("{name}", &name));
         }
         let bytes = std::fs::read(path).map_err(|e| format!("{name} : {e}"))?;
         let mime = match ext.as_str() {
@@ -110,11 +219,11 @@ fn attachment_from_path(path: &std::path::Path) -> Result<Attachment, String> {
         return Ok(Attachment { name, kind: AttKind::Image(format!("data:{mime};base64,{b64}")) });
     }
     if size > 300_000 {
-        return Err(format!("{name} : fichier trop gros pour être joint (300 Ko max). Utilise l'onglet Codage pour le lire."));
+        return Err(tr("{name} : fichier trop gros pour être joint (300 Ko max). Utilise l'onglet Codage pour le lire.").replace("{name}", &name));
     }
     let bytes = std::fs::read(path).map_err(|e| format!("{name} : {e}"))?;
     if bytes.contains(&0) {
-        return Err(format!("{name} : fichier binaire non pris en charge (texte ou image seulement)"));
+        return Err(tr("{name} : fichier binaire non pris en charge (texte ou image seulement)").replace("{name}", &name));
     }
     Ok(Attachment { name, kind: AttKind::Text(String::from_utf8_lossy(&bytes).into_owned()) })
 }
@@ -270,21 +379,24 @@ pub struct BraiseApp {
     from_queue: bool,
     /// Questions de cadrage en attente de réponses : (questions, réponses saisies, canal)
     questions: Option<(Vec<agent::Question>, Vec<String>, Sender<Vec<String>>)>,
+    /// Rapport du test « Tester mon installation »
+    diag: Arc<std::sync::Mutex<diag::Report>>,
+    /// Panneau de droite (Modifications, Fichiers, Terminal, Problèmes)
+    ws: workspace::Workspace,
+    /// Recherche dans les conversations
+    search: String,
+    search_hits: Vec<store::Hit>,
+    search_for: String,
+    /// Début de la tâche en cours (pour la notification de fin)
+    task_started: Option<std::time::Instant>,
 }
 
 impl BraiseApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let ctx = &cc.egui_ctx;
-        ctx.set_theme(egui::Theme::Dark);
-        let mut v = egui::Visuals::dark();
-        v.panel_fill = BG;
-        v.window_fill = Color32::from_rgb(28, 30, 36);
-        v.extreme_bg_color = BG_DEEP;
-        v.selection.bg_fill = Color32::from_rgb(150, 75, 20);
-        v.selection.stroke = Stroke::new(1.0, ACCENT);
-        v.hyperlink_color = ACCENT;
-        v.override_text_color = Some(TEXT);
-        ctx.set_visuals(v);
+        let initial = Settings::load();
+        theme::apply(ctx, &initial.theme);
+        crate::i18n::init(&initial.lang);
         ctx.global_style_mut(|s| {
             s.spacing.item_spacing = egui::vec2(8.0, 6.0);
             s.spacing.button_padding = egui::vec2(10.0, 4.0);
@@ -327,7 +439,7 @@ impl BraiseApp {
             other: Conv {
                 history: Vec::new(),
                 entries: vec![Entry::Info(
-                    "Onglet Chat : discussion libre avec le modèle, sans accès à tes fichiers.".into(),
+                    tr("Onglet Chat : discussion libre avec le modèle, sans accès à tes fichiers.").into(),
                 )],
                 input: String::new(),
                 state: ConvState::default(),
@@ -362,36 +474,48 @@ impl BraiseApp {
             awake: false,
             from_queue: false,
             questions: None,
+            diag: Default::default(),
+            ws: Default::default(),
+            search: String::new(),
+            search_hits: Vec::new(),
+            search_for: String::new(),
+            task_started: None,
         };
         update::cleanup_old();
         rag::configure(&app.settings.rag_model, app.settings.rag_gpu);
+        tools::set_trusted_mcp(app.settings.mcp_trusted.clone());
+        mcp::connect_all(app.cwd(), app.settings.mcp_enabled, Some(ctx.clone()));
         if app.settings.update_check {
             app.check_updates(false);
         }
         if app.settings.integrated {
             let model = PathBuf::from(&app.settings.model_path);
             if engine::server_exe().is_some() && model.is_file() {
-                app.entries.push(Entry::Info(format!(
-                    "Bienvenue dans Braise. Chargement de {} sur ta carte graphique…\nTape /help pour l'aide.",
-                    model.file_name().unwrap_or_default().to_string_lossy()
-                )));
+                app.entries.push(Entry::Info(
+                    tr("Bienvenue dans Braise. Chargement de {model} sur ta carte graphique…\nTape /help pour l'aide.")
+                        .replace("{model}", &model.file_name().unwrap_or_default().to_string_lossy()),
+                ));
                 if app.settings.autostart {
                     app.start_engine(ctx);
                 }
             } else {
                 app.entries.push(Entry::Info(
-                    "Bienvenue dans Braise ! Première utilisation : la fenêtre « Moteur local » va installer \
-                     llama.cpp et le modèle. Tout reste sur ton PC."
-                        .into(),
+                    i18n::pick(
+                        "Bienvenue dans Braise ! Première utilisation : la fenêtre « Moteur local » va installer \
+                         llama.cpp et le modèle. Tout reste sur ton PC.",
+                        "Welcome to Braise! First run: the “Local engine” window will install \
+                         llama.cpp and the model. Everything stays on your PC.",
+                    )
+                    .into(),
                 ));
                 app.show_settings = true;
                 app.engine.fetch_remote_files(&app.settings.hf_repo, ctx);
             }
         } else {
-            app.entries.push(Entry::Info(format!(
-                "Bienvenue dans Braise. Serveur externe : {}.\nTape /help pour l'aide.",
-                app.settings.base_url
-            )));
+            app.entries.push(Entry::Info(
+                tr("Bienvenue dans Braise. Serveur externe : {url}.\nTape /help pour l'aide.")
+                    .replace("{url}", &app.settings.base_url),
+            ));
             app.test_connection();
         }
         app
@@ -410,7 +534,7 @@ impl BraiseApp {
             if working && down && model_ok && !self.engine.is_busy() && !recent {
                 self.last_engine_restart = Some(std::time::Instant::now());
                 self.entries.push(Entry::Info(
-                    "Le moteur s'est arrêté pendant le travail : relance automatique (la tâche reprendra seule)…".into(),
+                    tr("Le moteur s'est arrêté pendant le travail : relance automatique (la tâche reprendra seule)…").into(),
                 ));
                 self.start_engine(ctx);
             }
@@ -433,7 +557,7 @@ impl BraiseApp {
         self.update_rx = Some(rx);
         self.update_manual = manual;
         if manual {
-            self.install_msg = Some(Ok("Vérification…".into()));
+            self.install_msg = Some(Ok(tr("Vérification…").into()));
         }
     }
 
@@ -476,10 +600,10 @@ impl BraiseApp {
                         }
                     }
                 }
-                self.entries.push(Entry::Info(format!(
-                    "Modifications annulées : {} fichier(s) remis dans leur état d'avant.",
-                    files.len()
-                )));
+                self.entries.push(Entry::Info(
+                    tr("Modifications annulées : {n} fichier(s) remis dans leur état d'avant.")
+                        .replace("{n}", &files.len().to_string()),
+                ));
                 self.history.push(ChatMessage::User(format!(
                     "[Note : l'utilisateur a annulé les modifications de fichiers de ta réponse précédente \
                      ({}). Ces fichiers sont revenus à leur état d'avant.]",
@@ -646,12 +770,12 @@ impl BraiseApp {
         }
         let Some(plan) = self.cur.plan.clone().filter(|p| !p.steps.is_empty()) else { return };
         if self.settings.integrated && self.engine.base_url().is_none() {
-            self.entries.push(Entry::Error("Le moteur local n'est pas démarré.".into()));
+            self.entries.push(Entry::Error(tr("Le moteur local n'est pas démarré.").into()));
             return;
         }
         let cwd = self.cwd();
         if !cwd.is_dir() {
-            self.entries.push(Entry::Error("Le dossier de travail n'existe pas.".into()));
+            self.entries.push(Entry::Error(tr("Le dossier de travail n'existe pas.").into()));
             return;
         }
         let web = self.settings.web_access;
@@ -661,16 +785,21 @@ impl BraiseApp {
             _ => self.history.insert(0, ChatMessage::System(sys)),
         }
         let todo = plan.steps.iter().filter(|s| s.status != StepStatus::Done).count();
-        self.entries.push(Entry::Info(format!(
-            "Exécution du plan : {todo} étape(s), chacune dans une session neuve (contexte vide). \
-             La vérification automatique tourne après chaque modification{}.",
-            match self.verify_cmd() {
-                Some(c) => format!(" ({c})"),
-                None => " (aucune commande de vérification pour ce projet)".into(),
-            }
-        )));
+        self.entries.push(Entry::Info(
+            tr("Exécution du plan : {todo} étape(s), chacune dans une session neuve (contexte vide). La vérification automatique tourne après chaque modification{verify}.")
+                .replace("{todo}", &todo.to_string())
+                .replace(
+                    "{verify}",
+                    &match self.verify_cmd() {
+                        Some(c) => format!(" ({c})"),
+                        None => tr(" (aucune commande de vérification pour ce projet)").into(),
+                    },
+                ),
+        ));
         self.stop.store(false, Ordering::Relaxed);
         self.turn = store::now() * 1000 + (self.turn % 1000) + 1;
+        self.checkpoint(&format!("plan : {}", plan.goal));
+        self.task_started = Some(std::time::Instant::now());
         let job = AgentJob {
             client: self.client(),
             history: self.history.clone(),
@@ -694,12 +823,28 @@ impl BraiseApp {
         self.rx = Some(agent::spawn(job, ctx.clone()));
     }
 
+    /// Point de sauvegarde Git avant une tâche de codage (si le dossier est un dépôt Git).
+    fn checkpoint(&mut self, label: &str) {
+        if !self.settings.git_checkpoints {
+            return;
+        }
+        let cwd = self.cwd();
+        if !git::is_repo(&cwd) {
+            return;
+        }
+        let label: String = label.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(70).collect();
+        if let Err(e) = git::checkpoint(&cwd, &format!("avant « {label} »")) {
+            self.entries.push(Entry::Info(tr("Point de sauvegarde Git impossible : {e}").replace("{e}", &e.to_string())));
+        }
+        self.ws.refresh();
+    }
+
     fn model_label(&self) -> String {
         if self.settings.integrated {
             PathBuf::from(&self.settings.model_path)
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "aucun modèle".into())
+                .unwrap_or_else(|| tr("aucun modèle").into())
         } else {
             self.settings.model.clone()
         }
@@ -713,7 +858,7 @@ impl BraiseApp {
         self.history.clear();
         self.entries.clear();
         self.cur = ConvState::default();
-        self.entries.push(Entry::Info("Nouvelle conversation.".into()));
+        self.entries.push(Entry::Info(tr("Nouvelle conversation.").into()));
         self.focus_input = true;
     }
 
@@ -749,7 +894,7 @@ impl BraiseApp {
         let res = store::save(&id, &saved);
         self.entries = saved.entries;
         if let Err(e) = res {
-            self.entries.push(Entry::Error(format!("Sauvegarde impossible : {e}")));
+            self.entries.push(Entry::Error(tr("Sauvegarde impossible : {e}").replace("{e}", &e.to_string())));
         }
         self.conv_list = store::list();
     }
@@ -803,13 +948,13 @@ impl BraiseApp {
 
     fn delete_conversation(&mut self, id: &str) {
         if let Err(e) = store::delete(id) {
-            self.entries.push(Entry::Error(format!("Suppression impossible : {e}")));
+            self.entries.push(Entry::Error(tr("Suppression impossible : {e}").replace("{e}", &e.to_string())));
         }
         if self.cur.id.as_deref() == Some(id) && !self.running() {
             self.history.clear();
             self.entries.clear();
             self.cur = ConvState::default();
-            self.entries.push(Entry::Info("Conversation supprimée.".into()));
+            self.entries.push(Entry::Info(tr("Conversation supprimée.").into()));
         }
         if self.other.state.id.as_deref() == Some(id) {
             self.other.history.clear();
@@ -825,10 +970,10 @@ impl BraiseApp {
         let s = &self.settings;
         let miss = voice::missing(&s.stt_model, &s.tts_voice);
         if !miss.is_empty() {
-            self.entries.push(Entry::Info(format!(
-                "Le mode vocal a besoin de : {}. Installe-les dans « Moteur & réglages » → Mode vocal (≈ 300 Mo, une seule fois).",
-                miss.join(", ")
-            )));
+            self.entries.push(Entry::Info(
+                tr("Le mode vocal a besoin de : {miss}. Installe-les dans « Moteur & réglages » → Mode vocal (≈ 300 Mo, une seule fois).")
+                    .replace("{miss}", &miss.join(", ")),
+            ));
             self.show_settings = true;
             return;
         }
@@ -844,7 +989,7 @@ impl BraiseApp {
             ) {
                 Ok(rt) => self.voice = Some(rt),
                 Err(e) => {
-                    self.entries.push(Entry::Error(format!("Mode vocal : {e}")));
+                    self.entries.push(Entry::Error(tr("Mode vocal : {e}").replace("{e}", &e.to_string())));
                     return;
                 }
             }
@@ -920,7 +1065,7 @@ impl BraiseApp {
                         rt.listen();
                     }
                 }
-                VoiceEvent::Error(e) => self.entries.push(Entry::Error(format!("Voix : {e}"))),
+                VoiceEvent::Error(e) => self.entries.push(Entry::Error(tr("Voix : {e}").replace("{e}", &e))),
             }
         }
         // Phrase dite pendant une réponse : l'envoyer une fois l'agent arrêté
@@ -964,7 +1109,7 @@ impl BraiseApp {
             let _ = tx.send(client.list_models());
         });
         self.conn_rx = Some(rx);
-        self.conn_status = Some(Ok("Test de connexion…".into()));
+        self.conn_status = Some(Ok(tr("Test de connexion…").into()));
     }
 
     fn send(&mut self, ctx: &egui::Context, voice: bool) {
@@ -978,33 +1123,66 @@ impl BraiseApp {
         let has_images = self.attachments.iter().any(|a| matches!(a.kind, AttKind::Image(_)));
         if has_images && self.settings.integrated && self.mmproj().is_none() {
             self.entries.push(Entry::Error(
-                "Pour envoyer des images, active la vision : Moteur & réglages → 2. Modèle → Vision.".into(),
+                tr("Pour envoyer des images, active la vision : Moteur & réglages → 2. Modèle → Vision.").into(),
             ));
             return;
         }
         if text.is_empty() {
-            text = "Regarde les pièces jointes.".into();
+            text = tr("Regarde les pièces jointes.").into();
         }
         self.input.clear();
         let mut display: Option<String> = None;
         match text.as_str() {
             "/clear" => return self.new_conversation(),
-            "/help" => return self.entries.push(Entry::Info(HELP.into())),
+            "/help" => {
+                let mut help = help().to_string();
+                let cmds = custom_commands(&self.cwd());
+                if !cmds.is_empty() {
+                    help.push_str(tr("\n\nTes commandes personnalisées :"));
+                    for (name, first) in cmds {
+                        help.push_str(&format!("\n  /{name}   {first}"));
+                    }
+                }
+                return self.entries.push(Entry::Info(help));
+            }
             "/compact" => return self.compact_conversation(ctx),
             "/init" => {
                 if self.tab != Tab::Code {
-                    self.entries.push(Entry::Error("/init s'utilise dans l'onglet Codage.".into()));
+                    self.entries.push(Entry::Error(tr("/init s'utilise dans l'onglet Codage.").into()));
                     return;
                 }
-                display = Some("/init : création du résumé du projet (BRAISE.md)".into());
+                display = Some(tr("/init : création du résumé du projet (BRAISE.md)").into());
                 text = INIT_PROMPT.into();
+            }
+            t if t.starts_with('/') => {
+                // Commandes personnalisées : .braise/commandes/<nom>.md (projet) ou %APPDATA%\Braise\commandes
+                let (name, args) = t[1..].split_once(char::is_whitespace).unwrap_or((&t[1..], ""));
+                match custom_command(&self.cwd(), name) {
+                    Some(body) => {
+                        display = Some(text.clone());
+                        text = if body.contains("$ARGUMENTS") {
+                            body.replace("$ARGUMENTS", args.trim())
+                        } else if args.trim().is_empty() {
+                            body
+                        } else {
+                            format!("{body}\n\n{}", args.trim())
+                        };
+                    }
+                    None => {
+                        self.entries.push(Entry::Error(
+                            tr("Commande inconnue : /{name}. Tape /help pour la liste (tu peux créer les tiennes dans .braise/commandes/{name}.md).")
+                                .replace("{name}", name),
+                        ));
+                        return;
+                    }
+                }
             }
             _ => {}
         }
         if self.settings.integrated && self.engine.base_url().is_none() {
             let msg = match self.engine.state() {
-                EngineState::Starting => "Le modèle est encore en train de charger, patiente quelques secondes.",
-                _ => "Le moteur local n'est pas démarré. Ouvre « Moteur local » pour le lancer.",
+                EngineState::Starting => tr("Le modèle est encore en train de charger, patiente quelques secondes."),
+                _ => tr("Le moteur local n'est pas démarré. Ouvre « Moteur local » pour le lancer."),
             };
             self.entries.push(Entry::Error(msg.into()));
             self.input = text;
@@ -1013,10 +1191,10 @@ impl BraiseApp {
         let coding = self.tab == Tab::Code;
         let mut cwd = self.cwd();
         if coding && !cwd.is_dir() {
-            self.entries.push(Entry::Error(format!(
-                "Le dossier de travail « {} » n'existe pas. Change-le dans les réglages.",
-                cwd.display()
-            )));
+            self.entries.push(Entry::Error(
+                tr("Le dossier de travail « {dir} » n'existe pas. Change-le dans les réglages.")
+                    .replace("{dir}", &cwd.display().to_string()),
+            ));
             return;
         }
         if !coding {
@@ -1059,6 +1237,10 @@ impl BraiseApp {
         self.save_current();
         self.stop.store(false, Ordering::Relaxed);
         self.turn = store::now() * 1000 + (self.turn % 1000) + 1; // identifiant unique du tour
+        if coding {
+            self.checkpoint(&text);
+        }
+        self.task_started = Some(std::time::Instant::now());
         let rag = coding && self.settings.rag_enabled && rag::installed(&self.settings.rag_model);
         // Mode Plan : on garde l'objectif d'un plan pas encore commencé, sinon on en démarre un nouveau
         let planning = coding && self.plan_mode;
@@ -1102,14 +1284,14 @@ impl BraiseApp {
             return;
         }
         if self.history.iter().filter(|m| m.user_text().is_some()).count() == 0 {
-            self.entries.push(Entry::Info("Rien à résumer pour l'instant.".into()));
+            self.entries.push(Entry::Info(tr("Rien à résumer pour l'instant.").into()));
             return;
         }
         if self.settings.integrated && self.engine.base_url().is_none() {
-            self.entries.push(Entry::Error("Le moteur local n'est pas démarré.".into()));
+            self.entries.push(Entry::Error(tr("Le moteur local n'est pas démarré.").into()));
             return;
         }
-        self.entries.push(Entry::Info("Résumé de la conversation en cours…".into()));
+        self.entries.push(Entry::Info(tr("Résumé de la conversation en cours…").into()));
         self.stop.store(false, Ordering::Relaxed);
         self.turn = store::now() * 1000 + (self.turn % 1000) + 1;
         let job = AgentJob {
@@ -1151,23 +1333,25 @@ impl BraiseApp {
         let Some((questions, answers, _)) = self.questions.as_mut() else { return false };
         let mut submit = None;
         egui::Frame::new()
-            .fill(Color32::from_rgb(26, 32, 40))
-            .stroke(Stroke::new(1.0, Color32::from_rgb(90, 150, 220)))
+            .fill(pal().card)
+            .stroke(Stroke::new(1.0, pal().info))
             .corner_radius(8.0)
             .inner_margin(10.0)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(
-                    RichText::new("❓ Avant de se lancer, Braise a besoin de quelques précisions")
+                    RichText::new(tr("❓ Avant de se lancer, Braise a besoin de quelques précisions"))
                         .strong()
-                        .color(Color32::from_rgb(140, 190, 255)),
+                        .color(pal().info),
                 );
                 ui.label(
-                    RichText::new(
+                    RichText::new(i18n::pick(
                         "Réponds une fois : ensuite il travaillera en continu jusqu'à la fin, sans plus rien demander. \
                          Laisse vide pour accepter sa proposition.",
-                    )
-                    .color(WEAK)
+                        "Answer once: it will then work continuously until the end, without asking anything else. \
+                         Leave empty to accept its suggestion.",
+                    ))
+                    .color(pal().weak)
                     .small(),
                 );
                 ui.add_space(4.0);
@@ -1176,7 +1360,7 @@ impl BraiseApp {
                         ui.label(RichText::new(format!("{}. {}", k + 1, q.question)).strong());
                         ui.add(
                             TextEdit::singleline(&mut answers[k])
-                                .hint_text(format!("par défaut : {}", q.default))
+                                .hint_text(tr("par défaut : {value}").replace("{value}", &q.default))
                                 .desired_width(f32::INFINITY),
                         );
                         ui.add_space(4.0);
@@ -1184,12 +1368,12 @@ impl BraiseApp {
                 });
                 ui.horizontal(|ui| {
                     if ui
-                        .button(RichText::new("▶ Répondre et lancer le travail").strong())
+                        .button(RichText::new(tr("▶ Répondre et lancer le travail")).strong())
                         .clicked()
                     {
                         submit = Some(answers.clone());
                     }
-                    if ui.button("Laisse-le décider").on_hover_text("Toutes ses propositions par défaut").clicked() {
+                    if ui.button(tr("Laisse-le décider")).on_hover_text(tr("Toutes ses propositions par défaut")).clicked() {
                         submit = Some(Vec::new());
                     }
                 });
@@ -1197,7 +1381,7 @@ impl BraiseApp {
         if let Some(a) = submit {
             if let Some((qs, _, reply)) = self.questions.take() {
                 // garder une trace lisible dans la conversation
-                let mut recap = String::from("Cadrage :\n");
+                let mut recap = String::from(tr("Cadrage :\n"));
                 for (k, q) in qs.iter().enumerate() {
                     let ans = a.get(k).map(|s| s.trim()).filter(|s| !s.is_empty()).unwrap_or(&q.default);
                     recap.push_str(&format!("• {} → {ans}\n", q.question));
@@ -1226,15 +1410,15 @@ impl BraiseApp {
                         let _ = std::fs::copy(&p, &dest);
                     }
                 }
-                self.entries.push(Entry::Info("Brouillon installé : génération accélérée. Redémarrage du moteur…".into()));
+                self.entries.push(Entry::Info(tr("Brouillon installé : génération accélérée. Redémarrage du moteur…").into()));
             } else if is_vision {
                 self.settings.mmproj_path = p.display().to_string();
                 self.settings.vision = true;
-                self.entries.push(Entry::Info("Vision installée. Redémarrage du moteur…".into()));
+                self.entries.push(Entry::Info(tr("Vision installée. Redémarrage du moteur…").into()));
             } else {
                 self.settings.model_path = p.display().to_string();
                 self.local_models = engine::local_models();
-                self.entries.push(Entry::Info("Modèle téléchargé. Démarrage du moteur…".into()));
+                self.entries.push(Entry::Info(tr("Modèle téléchargé. Démarrage du moteur…").into()));
             }
             self.settings.save();
             self.engine.stop();
@@ -1247,7 +1431,7 @@ impl BraiseApp {
                     Ok(Some(rel)) => self.update_avail = Some(rel),
                     Ok(None) => {
                         if self.update_manual {
-                            self.install_msg = Some(Ok(format!("Braise est à jour (v{}).", update::VERSION)));
+                            self.install_msg = Some(Ok(tr("Braise est à jour (v{v}).").replace("{v}", update::VERSION)));
                         }
                     }
                     Err(e) => {
@@ -1264,9 +1448,9 @@ impl BraiseApp {
                 self.conn_status = Some(match res {
                     Ok(m) => {
                         let s = if m.is_empty() {
-                            "Connecté.".to_string()
+                            tr("Connecté.").to_string()
                         } else {
-                            format!("Connecté · {} modèle(s) disponible(s)", m.len())
+                            tr("Connecté · {n} modèle(s) disponible(s)").replace("{n}", &m.len().to_string())
                         };
                         self.models = m;
                         Ok(s)
@@ -1357,20 +1541,23 @@ impl BraiseApp {
                         if let Some(s) = self.cur.plan.as_mut().and_then(|p| p.steps.get_mut(index)) {
                             s.status = StepStatus::Doing;
                         }
-                        self.entries.push(Entry::Info(format!(
-                            "▶ Étape {}/{} : {title}   (nouvelle session, contexte vide)",
-                            index + 1,
-                            total
-                        )));
+                        self.entries.push(Entry::Info(
+                            tr("▶ Étape {i}/{n} : {title}   (nouvelle session, contexte vide)")
+                                .replace("{i}", &(index + 1).to_string())
+                                .replace("{n}", &total.to_string())
+                                .replace("{title}", &title),
+                        ));
                     }
                     AgentEvent::StepDone { index, status, summary } => {
                         if let Some(s) = self.cur.plan.as_mut().and_then(|p| p.steps.get_mut(index)) {
                             s.status = status;
                             s.summary = summary.clone();
                         }
-                        let line = format!("Étape {} : {}", index + 1, if summary.is_empty() { "terminée".into() } else { summary });
+                        let line = tr("Étape {i} : {summary}")
+                            .replace("{i}", &(index + 1).to_string())
+                            .replace("{summary}", if summary.is_empty() { tr("terminée") } else { summary.as_str() });
                         self.entries.push(if status == StepStatus::Failed {
-                            Entry::Error(format!("{line}\n(étape non terminée)"))
+                            Entry::Error(format!("{line}\n{}", tr("(étape non terminée)")))
                         } else {
                             Entry::Info(line)
                         });
@@ -1397,14 +1584,32 @@ impl BraiseApp {
             self.questions = None;
             self.focus_input = true;
             if self.stop.load(Ordering::Relaxed) {
-                self.entries.push(Entry::Info("Arrêté.".into()));
+                self.entries.push(Entry::Info(tr("Arrêté.").into()));
             }
             let files = tools::changed_files(self.turn);
+            let n_files = files.len();
             if !files.is_empty() {
                 self.entries.push(Entry::Changes { turn: self.turn, files, undone: false });
             }
             self.save_current();
+            self.ws.refresh();
             let stopped = self.stop.load(Ordering::Relaxed);
+            // Notification système si la tâche a été longue et que la fenêtre n'est pas au premier plan
+            let long = self.task_started.take().is_some_and(|t| t.elapsed().as_secs() >= 30);
+            let more_coming = self.auto_execute_plan || !self.queue.is_empty();
+            if self.settings.notify && long && !more_coming && !ctx.input(|i| i.focused) {
+                let failed = matches!(self.entries.iter().rev().find(|e| !matches!(e, Entry::Changes { .. })), Some(Entry::Error(_)));
+                let body = if stopped {
+                    tr("Tâche arrêtée.").to_string()
+                } else if failed {
+                    tr("La tâche s'est arrêtée sur une erreur.").to_string()
+                } else if n_files > 0 {
+                    tr("Tâche terminée : {n} fichier(s) modifié(s).").replace("{n}", &n_files.to_string())
+                } else {
+                    tr("Réponse prête.").to_string()
+                };
+                notify("Braise", &body);
+            }
             // Mode autonome + Plan : on enchaîne directement sur l'exécution du plan
             if std::mem::take(&mut self.auto_execute_plan) && !stopped {
                 let ready = self
@@ -1413,7 +1618,7 @@ impl BraiseApp {
                     .as_ref()
                     .is_some_and(|p| !p.steps.is_empty() && p.steps.iter().all(|s| s.status == StepStatus::Todo));
                 if ready {
-                    self.entries.push(Entry::Info("Mode autonome : exécution du plan sans attendre de validation.".into()));
+                    self.entries.push(Entry::Info(tr("Mode autonome : exécution du plan sans attendre de validation.").into()));
                     self.execute_plan(ctx);
                 }
             }
@@ -1436,33 +1641,33 @@ impl BraiseApp {
         ui.horizontal(|ui| {
             if ui
                 .add(egui::Button::new(RichText::new("💬").size(16.0)).frame(false))
-                .on_hover_text("Afficher / masquer les conversations")
+                .on_hover_text(tr("Afficher / masquer les conversations"))
                 .clicked()
             {
                 self.show_sidebar = !self.show_sidebar;
             }
             ui.add(egui::Image::new((self.logo.id(), egui::vec2(24.0, 24.0))));
-            ui.label(RichText::new("Braise").strong().size(19.0).color(ACCENT));
+            ui.label(RichText::new("Braise").strong().size(19.0).color(pal().accent));
             ui.separator();
             let running = self.running();
-            for (t, name) in [(Tab::Chat, "  Chat  "), (Tab::Code, "  Codage  ")] {
+            for (t, name) in [(Tab::Chat, tr("  Chat  ")), (Tab::Code, tr("  Codage  "))] {
                 let selected = self.tab == t;
-                let text = RichText::new(name).strong().color(if selected { Color32::WHITE } else { WEAK });
+                let text = RichText::new(name).strong().color(if selected { theme::strong() } else { pal().weak });
                 let btn = egui::Button::new(text)
-                    .fill(if selected { Color32::from_rgb(120, 58, 18) } else { Color32::TRANSPARENT })
+                    .fill(if selected { pal().accent_dim } else { Color32::TRANSPARENT })
                     .corner_radius(6.0);
                 let r = ui.add_enabled(selected || !running, btn);
                 if r.clicked() {
                     self.switch_tab(t);
                 }
                 if running && !selected {
-                    r.on_disabled_hover_text("Attends la fin de la réponse");
+                    r.on_disabled_hover_text(tr("Attends la fin de la réponse"));
                 }
             }
             ui.separator();
             if self.tab == Tab::Code {
                 let dir = self.settings.working_dir.clone();
-                ui.label(RichText::new("Dossier").color(WEAK));
+                ui.label(RichText::new(tr("Dossier")).color(pal().weak));
                 let n = dir.chars().count();
                 let short = if n > 26 {
                     format!("…{}", dir.chars().skip(n - 25).collect::<String>())
@@ -1471,50 +1676,84 @@ impl BraiseApp {
                 };
                 ui.label(RichText::new(short).monospace()).on_hover_text(&dir);
                 if ui
-                    .add_enabled(!running, egui::Button::new("Changer…").small())
+                    .add_enabled(!running, egui::Button::new(tr("Changer…")).small())
                     .clicked()
                 {
                     if let Some(p) = rfd::FileDialog::new().set_directory(&dir).pick_folder() {
                         self.settings.working_dir = p.display().to_string();
                         self.settings.save();
                         self.new_conversation();
+                        // les connecteurs du projet dépendent du dossier
+                        mcp::connect_all(self.cwd(), self.settings.mcp_enabled, Some(ui.ctx().clone()));
                     }
                 }
             } else {
-                ui.label(RichText::new("Discussion libre, sans accès aux fichiers").color(WEAK));
+                ui.label(RichText::new(tr("Discussion libre, sans accès aux fichiers")).color(pal().weak));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Moteur & réglages").clicked() {
+                if ui.button(tr("Moteur & réglages")).clicked() {
                     self.show_settings = !self.show_settings;
+                }
+                if self.tab == Tab::Code {
+                    let n = self.ws.change_count();
+                    let label = if n > 0 { format!("{} ({n})", tr("🗂 Projet")) } else { tr("🗂 Projet").to_string() };
+                    let on = self.settings.show_workspace;
+                    if ui
+                        .add(egui::Button::new(RichText::new(label).color(if on { theme::strong() } else { pal().text }))
+                            .fill(if on { pal().accent_dim } else { pal().card }))
+                        .on_hover_text(tr("Panneau du projet : modifications et points de sauvegarde Git, fichiers, terminal, problèmes"))
+                        .clicked()
+                    {
+                        self.settings.show_workspace = !on;
+                        self.settings.save();
+                    }
+                }
+                // Choix rapide du thème de couleur
+                let mut chosen = None;
+                ui.menu_button("🎨", |ui| {
+                    for t in theme::THEMES {
+                        let current = theme::current_key() == t.key;
+                        if ui.selectable_label(current, tr(t.label)).clicked() {
+                            chosen = Some(t.key);
+                            ui.close();
+                        }
+                    }
+                })
+                .response
+                .on_hover_text(tr("Thème de couleur"));
+                if let Some(k) = chosen {
+                    self.settings.theme = k.to_string();
+                    self.settings.save();
+                    theme::apply(ui.ctx(), k);
                 }
                 // « Nouvelle conversation » est dans la barre latérale ; ici seulement si elle est masquée
                 if !self.show_sidebar
                     && ui
-                        .add_enabled(!self.running(), egui::Button::new("+ Nouvelle"))
-                        .on_hover_text("Nouvelle conversation")
+                        .add_enabled(!self.running(), egui::Button::new(tr("+ Nouvelle")))
+                        .on_hover_text(tr("Nouvelle conversation"))
                         .clicked()
                 {
                     self.new_conversation();
                 }
                 let (dot, tip) = if self.settings.integrated {
                     match self.engine.state() {
-                        EngineState::Running { .. } => (OK, "Moteur local prêt".to_string()),
-                        EngineState::Starting => (RUN, "Chargement du modèle…".to_string()),
-                        EngineState::Busy { what, .. } => (RUN, what),
-                        EngineState::Error(e) => (ERR, e),
-                        EngineState::Idle => (WEAK, "Moteur arrêté".to_string()),
+                        EngineState::Running { .. } => (pal().ok, tr("Moteur local prêt").to_string()),
+                        EngineState::Starting => (pal().run, tr("Chargement du modèle…").to_string()),
+                        EngineState::Busy { what, .. } => (pal().run, what),
+                        EngineState::Error(e) => (pal().err, e),
+                        EngineState::Idle => (pal().weak, tr("Moteur arrêté").to_string()),
                     }
                 } else {
                     match &self.conn_status {
-                        Some(Ok(s)) => (OK, s.clone()),
-                        Some(Err(e)) => (ERR, e.clone()),
-                        None => (WEAK, String::new()),
+                        Some(Ok(s)) => (pal().ok, s.clone()),
+                        Some(Err(e)) => (pal().err, e.clone()),
+                        None => (pal().weak, String::new()),
                     }
                 };
                 if matches!(self.engine.state(), EngineState::Starting) && self.settings.integrated {
                     ui.spinner();
                 }
-                ui.label(RichText::new(self.model_label()).color(WEAK)).on_hover_text(&tip);
+                ui.label(RichText::new(self.model_label()).color(pal().weak)).on_hover_text(&tip);
                 ui.label(RichText::new("●").color(dot)).on_hover_text(&tip);
             });
         });
@@ -1528,27 +1767,26 @@ impl BraiseApp {
             None => (llm::estimate_tokens(&self.history), false),
         };
         let f = (used as f32 / limit as f32).clamp(0.0, 1.0);
-        let color = if f < 0.6 { OK } else if f < 0.8 { RUN } else { ERR };
+        let color = if f < 0.6 { pal().ok } else if f < 0.8 { pal().run } else { pal().err };
         let k = |n: u64| if n >= 1000 { format!("{:.1}k", n as f64 / 1000.0) } else { n.to_string() };
         if let Some(tps) = self.cur.tps {
-            ui.label(RichText::new(format!("{tps:.0} tok/s")).color(WEAK).small())
-                .on_hover_text("Vitesse de génération de la dernière réponse");
-            ui.label(RichText::new("·").color(WEAK).small());
+            ui.label(RichText::new(format!("{tps:.0} tok/s")).color(pal().weak).small())
+                .on_hover_text(tr("Vitesse de génération de la dernière réponse"));
+            ui.label(RichText::new("·").color(pal().weak).small());
         }
         let text = format!("{}{} / {}", if exact { "" } else { "≈" }, k(used), k(limit));
-        ui.label(RichText::new(text).color(WEAK).small());
+        ui.label(RichText::new(text).color(pal().weak).small());
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(70.0, 6.0), egui::Sense::hover());
         let p = ui.painter();
-        p.rect_filled(rect, 3.0, Color32::from_rgb(45, 47, 56));
+        p.rect_filled(rect, 3.0, pal().track);
         let mut fill = rect;
         fill.set_width(rect.width() * f);
         p.rect_filled(fill, 3.0, color);
-        resp.on_hover_text(format!(
-            "Mémoire du modèle utilisée par cette conversation : {:.0} %.\n\
-             Vers 70 %, Braise raccourcit les anciennes sorties d'outils, puis résume le début de la conversation.",
-            f * 100.0
-        ));
-        ui.label(RichText::new("Mémoire").color(WEAK).small());
+        resp.on_hover_text(
+            tr("Mémoire du modèle utilisée par cette conversation : {pct} %.\nVers 70 %, Braise raccourcit les anciennes sorties d'outils, puis résume le début de la conversation.")
+                .replace("{pct}", &format!("{:.0}", f * 100.0)),
+        );
+        ui.label(RichText::new(tr("Mémoire")).color(pal().weak).small());
     }
 
     fn sidebar(&mut self, ui: &mut egui::Ui) {
@@ -1559,26 +1797,68 @@ impl BraiseApp {
         if ui
             .add_enabled(
                 !running,
-                egui::Button::new(RichText::new("+  Nouvelle conversation").strong())
+                egui::Button::new(RichText::new(tr("+  Nouvelle conversation")).strong())
                     .min_size(egui::vec2(w, 34.0))
-                    .fill(Color32::from_rgb(120, 58, 18)),
+                    .fill(pal().accent_dim),
             )
             .clicked()
         {
             action = Some(SideAction::New);
         }
-        ui.add_space(8.0);
+        ui.add_space(6.0);
+        ui.add(TextEdit::singleline(&mut self.search).hint_text(tr("🔍 Rechercher…")).desired_width(f32::INFINITY));
+        ui.add_space(4.0);
+        if !self.search.trim().is_empty() {
+            if self.search_for != self.search {
+                self.search_for = self.search.clone();
+                self.search_hits = store::search(&self.search);
+            }
+            ui.label(
+                RichText::new(tr("{n} résultat(s) dans tes conversations").replace("{n}", &self.search_hits.len().to_string()))
+                    .color(pal().weak)
+                    .small(),
+            );
+            let mut open = None;
+            ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                for h in &self.search_hits {
+                    let tag = if h.meta.kind == "code" { tr("Codage") } else { tr("Chat") };
+                    let r = ui.add(
+                        egui::Button::new(RichText::new(&h.meta.title).strong())
+                            .frame(false)
+                            .wrap_mode(egui::TextWrapMode::Truncate),
+                    );
+                    ui.label(RichText::new(format!("{tag} · {}", store::ago(h.meta.updated))).small().color(pal().weak));
+                    if !h.snippet.is_empty() {
+                        ui.add(egui::Label::new(RichText::new(&h.snippet).small().italics().color(pal().weak)).wrap());
+                    }
+                    ui.add_space(4.0);
+                    if r.clicked() && !running {
+                        open = Some((h.meta.kind.clone(), h.meta.id.clone()));
+                    }
+                }
+            });
+            if let Some((kind, id)) = open {
+                let tab = if kind == "code" { Tab::Code } else { Tab::Chat };
+                if self.tab != tab {
+                    self.switch_tab(tab);
+                }
+                self.open_conversation(&id);
+                self.search.clear();
+                self.search_for.clear();
+            }
+            return;
+        }
         let kind = self.tab.kind();
         ui.label(
-            RichText::new(if self.tab == Tab::Code { "Conversations · Codage" } else { "Conversations · Chat" })
-                .color(WEAK)
+            RichText::new(if self.tab == Tab::Code { tr("Conversations · Codage") } else { tr("Conversations · Chat") })
+                .color(pal().weak)
                 .small(),
         );
         ui.add_space(2.0);
         let items: Vec<store::Meta> = self.conv_list.iter().filter(|m| m.kind == kind).cloned().collect();
         ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             if items.is_empty() {
-                ui.label(RichText::new("Aucune conversation enregistrée.").color(WEAK).italics().small());
+                ui.label(RichText::new(tr("Aucune conversation enregistrée.")).color(pal().weak).italics().small());
             }
             for m in items {
                 let selected = self.cur.id.as_deref() == Some(m.id.as_str());
@@ -1600,9 +1880,9 @@ impl BraiseApp {
                 let (rect, resp) =
                     ui.allocate_exact_size(egui::vec2(ui.available_width(), 42.0), egui::Sense::click());
                 let bg = if selected {
-                    Color32::from_rgb(64, 40, 24)
+                    pal().selected
                 } else if resp.hovered() {
-                    Color32::from_rgb(34, 36, 44)
+                    pal().hover
                 } else {
                     Color32::TRANSPARENT
                 };
@@ -1613,25 +1893,37 @@ impl BraiseApp {
                     egui::Align2::LEFT_TOP,
                     &m.title,
                     FontId::proportional(14.0),
-                    if selected { Color32::WHITE } else { TEXT },
+                    if selected { theme::strong() } else { pal().text },
                 );
                 p.text(
                     rect.left_top() + egui::vec2(10.0, 25.0),
                     egui::Align2::LEFT_TOP,
                     store::ago(m.updated),
                     FontId::proportional(11.5),
-                    WEAK,
+                    pal().weak,
                 );
                 let resp = resp.on_hover_text(&m.title);
                 if resp.clicked() && !selected && !running {
                     action = Some(SideAction::Open(m.id.clone()));
                 }
                 resp.context_menu(|ui| {
-                    if ui.button("Renommer").clicked() {
+                    if ui.button(tr("Renommer")).clicked() {
                         self.renaming = Some((m.id.clone(), m.title.clone()));
                         ui.close();
                     }
-                    if ui.button(RichText::new("Supprimer").color(ERR)).clicked() {
+                    if ui.button(tr("Exporter en Markdown…")).clicked() {
+                        ui.close();
+                        export_conversation(&m.id, false);
+                    }
+                    if ui
+                        .button(tr("Exporter en page web (→ PDF)…"))
+                        .on_hover_text(tr("Ouvre ensuite le fichier dans ton navigateur, puis Imprimer → Enregistrer en PDF"))
+                        .clicked()
+                    {
+                        ui.close();
+                        export_conversation(&m.id, true);
+                    }
+                    if ui.button(RichText::new(tr("Supprimer")).color(pal().err)).clicked() {
                         self.confirm_delete = Some(m.id.clone());
                         ui.close();
                     }
@@ -1659,18 +1951,18 @@ impl BraiseApp {
             .map(|m| m.title.clone())
             .unwrap_or_default();
         let mut decided = None;
-        egui::Window::new("Supprimer la conversation ?")
+        egui::Window::new(tr("Supprimer la conversation ?"))
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
-                ui.label(format!("« {title} » sera supprimée définitivement."));
+                ui.label(tr("« {title} » sera supprimée définitivement.").replace("{title}", &title));
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui.button(RichText::new("Supprimer").color(ERR)).clicked() {
+                    if ui.button(RichText::new(tr("Supprimer")).color(pal().err)).clicked() {
                         decided = Some(true);
                     }
-                    if ui.button("Annuler").clicked() {
+                    if ui.button(tr("Annuler")).clicked() {
                         decided = Some(false);
                     }
                 });
@@ -1696,13 +1988,13 @@ impl BraiseApp {
         let phase = rt.phase();
         let t = ui.input(|i| i.time) as f32;
         let (color, target, label) = match phase {
-            Phase::Loading => (WEAK, 0.15 + 0.1 * (t * 3.0).sin(), "Préparation de la voix…"),
-            Phase::Listening => (ACCENT, rt.mic_level() * 4.0, "Je t'écoute…"),
-            Phase::Hearing => (Color32::from_rgb(255, 180, 90), rt.mic_level() * 4.0, "Je t'entends…"),
-            Phase::Transcribing => (RUN, 0.25 + 0.15 * (t * 5.0).sin(), "Je transcris…"),
-            Phase::Thinking => (RUN, 0.3 + 0.2 * (t * 4.0).sin(), "Je réfléchis…"),
-            Phase::Speaking => (Color32::from_rgb(255, 210, 160), rt.out_level() * 2.5, "Je parle…"),
-            Phase::Paused => (WEAK, 0.0, "En pause"),
+            Phase::Loading => (pal().weak, 0.15 + 0.1 * (t * 3.0).sin(), tr("Préparation de la voix…")),
+            Phase::Listening => (pal().accent, rt.mic_level() * 4.0, tr("Je t'écoute…")),
+            Phase::Hearing => (Color32::from_rgb(255, 180, 90), rt.mic_level() * 4.0, tr("Je t'entends…")),
+            Phase::Transcribing => (pal().run, 0.25 + 0.15 * (t * 5.0).sin(), tr("Je transcris…")),
+            Phase::Thinking => (pal().run, 0.3 + 0.2 * (t * 4.0).sin(), tr("Je réfléchis…")),
+            Phase::Speaking => (Color32::from_rgb(255, 210, 160), rt.out_level() * 2.5, tr("Je parle…")),
+            Phase::Paused => (pal().weak, 0.0, tr("En pause")),
         };
         self.voice_level += (target.clamp(0.0, 1.0) - self.voice_level) * 0.25;
         let lvl = self.voice_level;
@@ -1710,13 +2002,13 @@ impl BraiseApp {
         let mut stop = false;
         let mut interrupt = false;
         let ptt = rt.is_ptt();
-        let label = if ptt && phase == Phase::Listening { "Maintiens Espace pour parler" } else { label };
+        let label = if ptt && phase == Phase::Listening { tr("Maintiens Espace pour parler") } else { label };
         let mut orb_down = false;
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             let (rect, orb) = ui.allocate_exact_size(egui::vec2(110.0, 110.0), egui::Sense::click_and_drag());
             orb_down = orb.is_pointer_button_down_on();
-            let orb = if ptt { orb.on_hover_text("Maintiens le clic (ou Espace) pendant que tu parles") } else { orb };
+            let orb = if ptt { orb.on_hover_text(tr("Maintiens le clic (ou Espace) pendant que tu parles")) } else { orb };
             let _ = orb;
             let c = rect.center();
             let r = 26.0 + lvl * 24.0;
@@ -1732,33 +2024,33 @@ impl BraiseApp {
                 ui.add_space(14.0);
                 ui.label(RichText::new(label).size(20.0).strong().color(color));
                 if !self.last_heard.is_empty() {
-                    ui.label(RichText::new(format!("« {} »", self.last_heard)).color(WEAK).italics());
+                    ui.label(RichText::new(format!("« {} »", self.last_heard)).color(pal().weak).italics());
                 } else {
                     ui.label(
                         RichText::new(if ptt {
-                            "Maintiens Espace (ou le cercle) pendant que tu parles, relâche pour envoyer."
+                            tr("Maintiens Espace (ou le cercle) pendant que tu parles, relâche pour envoyer.")
                         } else {
-                            "Parle normalement, je réponds quand tu fais une pause."
+                            tr("Parle normalement, je réponds quand tu fais une pause.")
                         })
-                        .color(WEAK),
+                        .color(pal().weak),
                     );
                 }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if matches!(phase, Phase::Thinking | Phase::Speaking | Phase::Transcribing)
-                        && ui.button("Interrompre").clicked()
+                        && ui.button(tr("Interrompre")).clicked()
                     {
                         interrupt = true;
                     }
                     if ui
-                        .button(RichText::new("Terminer le mode vocal").color(ERR))
+                        .button(RichText::new(tr("Terminer le mode vocal")).color(pal().err))
                         .clicked()
                     {
                         stop = true;
                     }
                     ui.label(
-                        RichText::new(if self.tab == Tab::Code { "Onglet Codage" } else { "Onglet Chat" })
-                            .color(WEAK)
+                        RichText::new(if self.tab == Tab::Code { tr("Onglet Codage") } else { tr("Onglet Chat") })
+                            .color(pal().weak)
                             .small(),
                     );
                 });
@@ -1799,30 +2091,38 @@ impl BraiseApp {
             let done = plan.steps.iter().filter(|s| s.status == StepStatus::Done).count();
             let total = plan.steps.len();
             egui::Frame::new()
-                .fill(Color32::from_rgb(30, 28, 36))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(80, 64, 110)))
+                .fill(pal().card)
+                .stroke(Stroke::new(1.0, pal().plan))
                 .corner_radius(8.0)
                 .inner_margin(8.0)
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("🗺 Plan · {done}/{total} étapes")).strong().color(Color32::from_rgb(190, 170, 255)));
+                        ui.label(
+                            RichText::new(
+                                tr("🗺 Plan · {done}/{total} étapes")
+                                    .replace("{done}", &done.to_string())
+                                    .replace("{total}", &total.to_string()),
+                            )
+                            .strong()
+                            .color(pal().plan),
+                        );
                         if !plan.goal.is_empty() {
                             let g: String = plan.goal.chars().take(80).collect();
-                            ui.label(RichText::new(g).color(WEAK).small()).on_hover_text(&plan.goal);
+                            ui.label(RichText::new(g).color(pal().weak).small()).on_hover_text(&plan.goal);
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("×").on_hover_text("Fermer le plan").clicked() {
+                            if ui.small_button("×").on_hover_text(tr("Fermer le plan")).clicked() {
                                 close = true;
                             }
                             if done < total
                                 && ui
                                     .add_enabled(
                                         !running,
-                                        egui::Button::new(RichText::new(if done == 0 { "▶ Exécuter le plan" } else { "▶ Reprendre" }).strong())
-                                            .fill(Color32::from_rgb(80, 60, 130)),
+                                        egui::Button::new(RichText::new(if done == 0 { tr("▶ Exécuter le plan") } else { tr("▶ Reprendre") }).strong())
+                                            .fill(pal().accent_dim),
                                     )
-                                    .on_hover_text("Chaque étape est faite dans une session neuve (contexte vide), avec vérification automatique.")
+                                    .on_hover_text(tr("Chaque étape est faite dans une session neuve (contexte vide), avec vérification automatique."))
                                     .clicked()
                             {
                                 execute = true;
@@ -1834,11 +2134,11 @@ impl BraiseApp {
                             let r = ui.horizontal(|ui| {
                                 ui.label(icon(s.status));
                                 let txt = RichText::new(format!("{}. {}", i + 1, s.title));
-                                ui.label(if s.status == StepStatus::Doing { txt.strong().color(RUN) } else { txt });
+                                ui.label(if s.status == StepStatus::Doing { txt.strong().color(pal().run) } else { txt });
                             });
                             let mut tip = s.details.clone();
                             if !s.summary.is_empty() {
-                                tip.push_str(&format!("\n\nFait : {}", s.summary));
+                                tip.push_str(&tr("\n\nFait : {summary}").replace("{summary}", &s.summary));
                             }
                             r.response.on_hover_text(tip);
                         }
@@ -1848,18 +2148,26 @@ impl BraiseApp {
         } else if !self.cur.todos.is_empty() {
             let done = self.cur.todos.iter().filter(|t| t.status == "done").count();
             egui::Frame::new()
-                .fill(Color32::from_rgb(26, 30, 30))
+                .fill(pal().card)
                 .corner_radius(8.0)
                 .inner_margin(8.0)
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(RichText::new(format!("Tâches · {done}/{}", self.cur.todos.len())).strong().color(OK));
+                    ui.label(
+                        RichText::new(
+                            tr("Tâches · {done}/{total}")
+                                .replace("{done}", &done.to_string())
+                                .replace("{total}", &self.cur.todos.len().to_string()),
+                        )
+                        .strong()
+                        .color(pal().ok),
+                    );
                     ScrollArea::vertical().id_salt("todos").max_height(110.0).show(ui, |ui| {
                         for t in &self.cur.todos {
                             let (ic, col) = match t.status.as_str() {
-                                "done" => ("✅", WEAK),
-                                "in_progress" => ("⏳", RUN),
-                                _ => ("⬜", TEXT),
+                                "done" => ("✅", pal().weak),
+                                "in_progress" => ("⏳", pal().run),
+                                _ => ("⬜", pal().text),
                             };
                             ui.horizontal(|ui| {
                                 ui.label(ic);
@@ -1890,29 +2198,29 @@ impl BraiseApp {
         if let Some(p) = &self.pending {
             let mut decision = None;
             egui::Frame::new()
-                .fill(Color32::from_rgb(40, 32, 26))
-                .stroke(Stroke::new(1.0, ACCENT))
+                .fill(pal().card_warm)
+                .stroke(Stroke::new(1.0, pal().accent))
                 .corner_radius(8.0)
                 .inner_margin(10.0)
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(
-                        RichText::new(format!("Autoriser ?   {}", tools::summary(&p.name, &p.args)))
+                        RichText::new(format!("{}   {}", tr("Autoriser ?"), tools::summary(&p.name, &p.args)))
                             .strong()
-                            .color(ACCENT),
+                            .color(pal().accent),
                     );
                     ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                         permission_preview(ui, &p.name, &p.args);
                     });
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        if ui.button(RichText::new("Autoriser  (Entrée)").strong()).clicked() {
+                        if ui.button(RichText::new(tr("Autoriser  (Entrée)")).strong()).clicked() {
                             decision = Some(Decision::Allow);
                         }
-                        if ui.button("Toujours autoriser (cette session)").clicked() {
+                        if ui.button(tr("Toujours autoriser (cette session)")).clicked() {
                             decision = Some(Decision::AllowSession);
                         }
-                        if ui.button("Refuser  (Échap)").clicked() {
+                        if ui.button(tr("Refuser  (Échap)")).clicked() {
                             decision = Some(Decision::Deny);
                         }
                     });
@@ -1967,17 +2275,17 @@ impl BraiseApp {
         if !self.queue.is_empty() {
             let mut remove = None;
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("En attente :").color(WEAK).small());
+                ui.label(RichText::new(tr("En attente :")).color(pal().weak).small());
                 for (i, q) in self.queue.iter().enumerate() {
                     let short: String = q.chars().take(50).collect();
                     egui::Frame::new()
-                        .fill(Color32::from_rgb(30, 34, 44))
+                        .fill(pal().card)
                         .corner_radius(10.0)
                         .inner_margin(egui::Margin::symmetric(8, 3))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(format!("⏭ {short}")).small()).on_hover_text(q);
-                                if ui.small_button("×").on_hover_text("Retirer de la file").clicked() {
+                                if ui.small_button("×").on_hover_text(tr("Retirer de la file")).clicked() {
                                     remove = Some(i);
                                 }
                             });
@@ -1996,13 +2304,13 @@ impl BraiseApp {
                 for (i, a) in self.attachments.iter().enumerate() {
                     let icon = if matches!(a.kind, AttKind::Image(_)) { "🖼" } else { "📎" };
                     egui::Frame::new()
-                        .fill(USER_BG)
+                        .fill(pal().user_bg)
                         .corner_radius(10.0)
                         .inner_margin(egui::Margin::symmetric(8, 3))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(format!("{icon} {}", a.name)).small());
-                                if ui.small_button("×").on_hover_text("Retirer").clicked() {
+                                if ui.small_button("×").on_hover_text(tr("Retirer")).clicked() {
                                     remove = Some(i);
                                 }
                             });
@@ -2024,9 +2332,9 @@ impl BraiseApp {
                     pick_mention = Some(sugg[0].clone());
                 }
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("@ joindre :").color(ACCENT).small());
+                    ui.label(RichText::new(tr("@ joindre :")).color(pal().accent).small());
                     for f in &sugg {
-                        if ui.small_button(f).on_hover_text("Joindre ce fichier à ton message (Tab = le premier)").clicked() {
+                        if ui.small_button(f).on_hover_text(tr("Joindre ce fichier à ton message (Tab = le premier)")).clicked() {
                             pick_mention = Some(f.clone());
                         }
                     }
@@ -2050,19 +2358,37 @@ impl BraiseApp {
         let mut send = enter;
         ui.horizontal(|ui| {
             let w = ui.available_width() - 100.0;
-            let resp = ui.add_sized(
-                [w, 72.0],
-                TextEdit::multiline(&mut self.input)
-                    .id(self.input_id)
-                    .hint_text(if running {
-                        "Braise travaille… Tape la suite : elle sera envoyée dès qu'il aura fini (Entrée)"
-                    } else if self.plan_mode && self.tab == Tab::Code {
-                        "🗺 Décris la tâche : Braise va explorer et proposer un plan, sans rien modifier…"
-                    } else {
-                        "Demande quelque chose à Braise…  (Entrée : envoyer · Maj+Entrée : nouvelle ligne)"
-                    })
-                    .desired_rows(3),
-            );
+            let hint = if running {
+                tr("Braise travaille… Tape la suite : elle sera envoyée dès qu'il aura fini (Entrée)")
+            } else if self.plan_mode && self.tab == Tab::Code {
+                tr("🗺 Décris la tâche : Braise va explorer et proposer un plan, sans rien modifier…")
+            } else {
+                tr("Demande quelque chose à Braise…  (Entrée : envoyer · Maj+Entrée : nouvelle ligne)")
+            };
+            // Hauteur limitée : un long texte collé défile au lieu de pousser les boutons hors de la fenêtre
+            let max_h = (ui.ctx().content_rect().height() * 0.35).clamp(72.0, 280.0);
+            let input = &mut self.input;
+            let input_id = self.input_id;
+            let resp = ui
+                .vertical(|ui| {
+                    ui.set_width(w);
+                    ScrollArea::vertical()
+                        .id_salt("input_scroll")
+                        .max_height(max_h)
+                        .auto_shrink([false, true])
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            ui.add(
+                                TextEdit::multiline(input)
+                                    .id(input_id)
+                                    .hint_text(hint)
+                                    .desired_rows(3)
+                                    .desired_width(w - 12.0),
+                            )
+                        })
+                        .inner
+                })
+                .inner;
             if self.focus_input {
                 resp.request_focus();
                 self.focus_input = false;
@@ -2070,25 +2396,25 @@ impl BraiseApp {
             ui.vertical(|ui| {
                 if running {
                     if ui
-                        .add_sized([90.0, 34.0], egui::Button::new(RichText::new("Arrêter").color(ERR)))
+                        .add_sized([90.0, 34.0], egui::Button::new(RichText::new(tr("Arrêter")).color(pal().err)))
                         .clicked()
                     {
                         self.stop_agent();
                     }
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(RichText::new("travaille").color(WEAK).small());
+                        ui.label(RichText::new(tr("travaille")).color(pal().weak).small());
                     });
                 } else {
                     if ui
-                        .add_sized([90.0, 34.0], egui::Button::new(RichText::new("Envoyer").strong()).fill(Color32::from_rgb(150, 70, 20)))
+                        .add_sized([90.0, 34.0], egui::Button::new(RichText::new(tr("Envoyer")).strong()).fill(pal().accent_dim))
                         .clicked()
                     {
                         send = true;
                     }
                     if ui
-                        .add_sized([90.0, 30.0], egui::Button::new("🎤 Vocal"))
-                        .on_hover_text("Mode vocal : parle, Braise te répond à voix haute")
+                        .add_sized([90.0, 30.0], egui::Button::new(tr("🎤 Vocal")))
+                        .on_hover_text(tr("Mode vocal : parle, Braise te répond à voix haute"))
                         .clicked()
                     {
                         want_voice = true;
@@ -2103,28 +2429,39 @@ impl BraiseApp {
         let mut picked: Option<Vec<PathBuf>> = None;
         let mut paste_btn = false;
         ui.horizontal(|ui| {
-            if ui
-                .add_enabled(!running, egui::Button::new("📎 Joindre").small())
-                .on_hover_text("Joindre des fichiers texte ou des images.\nTu peux aussi les glisser dans la fenêtre, ou coller une capture avec Ctrl+V.")
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let sep = |ui: &mut egui::Ui| {
+                ui.add(egui::Separator::default().vertical().spacing(12.0));
+            };
+            // Actions
+            if pill(ui, "📎", tr("Joindre"), None, false, !running)
+                .on_hover_text(tr("Joindre des fichiers texte ou des images.\nTu peux aussi les glisser dans la fenêtre, ou coller une capture avec Ctrl+V."))
                 .clicked()
             {
                 picked = rfd::FileDialog::new().pick_files();
             }
-            if ui
-                .add_enabled(!running, egui::Button::new("🖼 Coller").small())
-                .on_hover_text("Joindre l'image du presse-papiers (capture d'écran)")
+            if pill(ui, "🖼", tr("Coller"), None, false, !running)
+                .on_hover_text(tr("Joindre l'image du presse-papiers (capture d'écran)"))
                 .clicked()
             {
                 paste_btn = true;
             }
+            // Modes (onglet Codage)
             if self.tab == Tab::Code {
-                ui.toggle_value(&mut self.plan_mode, "🗺 Plan").on_hover_text(
+                sep(ui);
+                if pill(ui, "🗺", tr("Plan"), Some(self.plan_mode), false, true).on_hover_text(i18n::pick(
                     "Mode Plan, pour les grosses tâches : Braise explore et propose un plan sans rien modifier.\n\
                      Tu le valides, puis chaque étape est exécutée dans une session neuve (contexte vide),\n\
                      avec vérification automatique de la compilation. La mémoire ne déborde plus.",
-                );
+                    "Plan mode, for big tasks: Braise explores and proposes a plan without changing anything.\n\
+                     You approve it, then each step runs in a fresh session (empty context),\n\
+                     with automatic build verification. Memory no longer overflows.",
+                )).clicked()
+                {
+                    self.plan_mode = !self.plan_mode;
+                }
                 let was = self.autonomous;
-                ui.toggle_value(&mut self.autonomous, "🔁 Autonome").on_hover_text(
+                if pill(ui, "🔁", tr("Autonome"), Some(self.autonomous), false, true).on_hover_text(i18n::pick(
                     "Mode autonome : Braise code sans s'arrêter jusqu'à ce que la tâche soit finie.\n\
                      • Pas de limite d'étapes, pas de demande de validation.\n\
                      • Garde-fous : écritures hors du dossier du projet et commandes dangereuses refusées d'office.\n\
@@ -2132,42 +2469,65 @@ impl BraiseApp {
                      • S'il reste des tâches dans sa liste, il continue ; avec 🗺 Plan, le plan s'exécute tout seul.\n\
                      • Le PC ne se met pas en veille pendant le travail.\n\
                      Annulation possible à la fin avec « Annuler ces modifications ».",
-                );
+                    "Autonomous mode: Braise codes without stopping until the task is finished.\n\
+                     • No step limit, no approval requests.\n\
+                     • Safeguards: writes outside the project folder and dangerous commands are refused outright.\n\
+                     • Automatic recovery if the model server drops (engine restarted if needed).\n\
+                     • If tasks remain in its list, it keeps going; with 🗺 Plan, the plan runs on its own.\n\
+                     • The PC does not go to sleep during work.\n\
+                     You can undo everything at the end with “Undo these changes”.",
+                )).clicked()
+                {
+                    self.autonomous = !self.autonomous;
+                }
                 if self.autonomous && !was {
                     self.entries.push(Entry::Info(
-                        "Mode autonome activé : Braise va travailler sans demander de validation. Les actions \
-                         dangereuses ou hors du dossier du projet sont refusées automatiquement."
-                            .into(),
+                        i18n::pick(
+                            "Mode autonome activé : Braise va travailler sans demander de validation. Les actions \
+                             dangereuses ou hors du dossier du projet sont refusées automatiquement.",
+                            "Autonomous mode on: Braise will work without asking for approval. Dangerous actions \
+                             or actions outside the project folder are refused automatically.",
+                        )
+                        .into(),
                     ));
                 }
             }
-            ui.separator();
-            if ui
-                .checkbox(&mut self.settings.web_access, "🌐 Web")
-                .on_hover_text(
+            // Options
+            sep(ui);
+            if pill(ui, "🌐", "Web", Some(self.settings.web_access), false, true)
+                .on_hover_text(i18n::pick(
                     "Le modèle peut chercher sur internet (DuckDuckGo) et lire des pages.\n\
                      Le modèle reste local, mais tes recherches sortent sur le web.",
-                )
-                .changed()
+                    "The model can search the internet (DuckDuckGo) and read pages.\n\
+                     The model stays local, but your searches go out to the web.",
+                ))
+                .clicked()
             {
+                self.settings.web_access = !self.settings.web_access;
                 self.settings.save();
             }
-            ui.separator();
-            let mut auto = self.auto_approve.load(Ordering::Relaxed);
-            if ui
-                .checkbox(&mut auto, "Tout accepter")
-                .on_hover_text(
-                    "Accepter automatiquement les modifications de fichiers et les commandes,\n\
-                     sans demander à chaque fois. (Tu peux toujours annuler les modifications de fichiers.)",
-                )
-                .changed()
+            let auto = self.auto_approve.load(Ordering::Relaxed);
+            if pill(ui, "⚡", tr("Tout accepter"), Some(auto), true, true)
+                .on_hover_text(if auto {
+                    i18n::pick(
+                        "ACTIVÉ : les modifications de fichiers et les commandes passent sans confirmation.\n\
+                         (Les actions dangereuses restent refusées ; « Annuler ces modifications » reste possible.)",
+                        "ON: file changes and commands go through without confirmation.\n\
+                         (Dangerous actions are still refused; “Undo these changes” is still possible.)",
+                    )
+                } else {
+                    i18n::pick(
+                        "Accepter automatiquement les modifications de fichiers et les commandes,\n\
+                         sans demander à chaque fois. (Tu peux toujours annuler les modifications de fichiers.)",
+                        "Automatically accept file changes and commands,\n\
+                         without asking each time. (You can always undo file changes.)",
+                    )
+                })
+                .clicked()
             {
-                self.auto_approve.store(auto, Ordering::Relaxed);
-                self.settings.auto_approve = auto;
+                self.auto_approve.store(!auto, Ordering::Relaxed);
+                self.settings.auto_approve = !auto;
                 self.settings.save();
-            }
-            if auto {
-                ui.label(RichText::new("⚠ sans confirmation").color(RUN).small());
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 self.context_gauge(ui);
@@ -2179,7 +2539,7 @@ impl BraiseApp {
         if paste_btn {
             match attachment_from_clipboard() {
                 Some(a) => self.attachments.push(a),
-                None => self.entries.push(Entry::Info("Le presse-papiers ne contient pas d'image.".into())),
+                None => self.entries.push(Entry::Info(tr("Le presse-papiers ne contient pas d'image.").into())),
             }
         }
         ui.add_space(4.0);
@@ -2209,22 +2569,32 @@ impl BraiseApp {
                 ui.vertical(|ui| {
                     ui.set_max_width(max_w);
                     let n = self.entries.len();
-                    let mut undo = None;
+                    let mut act = None;
                     for (i, e) in self.entries.iter().enumerate() {
-                        if let Some(t) = render_entry(ui, e, running && i + 1 == n, running) {
-                            undo = Some(t);
+                        if let Some(a) = render_entry(ui, e, running && i + 1 == n, running) {
+                            act = Some(a);
                         }
                         ui.add_space(6.0);
                     }
-                    if let Some(t) = undo {
-                        self.undo(t);
+                    match act {
+                        Some(EntryAction::Undo(t)) => self.undo(t),
+                        Some(EntryAction::Speak(text)) if text.is_empty() => voice::stop_reading(),
+                        Some(EntryAction::Speak(text)) => {
+                            if let Err(e) = voice::speak_once(text, &self.settings.tts_voice, self.settings.tts_speed) {
+                                self.entries.push(Entry::Error(e));
+                            }
+                        }
+                        None => {}
+                    }
+                    if voice::is_speaking() {
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
                     }
                     if running && self.pending.is_none() {
                         let streaming = matches!(self.entries.last(), Some(Entry::Assistant { text, .. }) if !text.is_empty());
                         if !streaming {
                             ui.horizontal(|ui| {
                                 ui.spinner();
-                                ui.label(RichText::new("Braise réfléchit…").color(WEAK).italics());
+                                ui.label(RichText::new(tr("Braise réfléchit…")).color(pal().weak).italics());
                             });
                         }
                     }
@@ -2236,7 +2606,7 @@ impl BraiseApp {
     fn settings_window(&mut self, ctx: &egui::Context) {
         let mut open = self.show_settings;
         let before = self.settings.clone();
-        egui::Window::new("Moteur & réglages")
+        egui::Window::new(tr("Moteur & réglages"))
             .open(&mut open)
             .resizable(true)
             .default_width(600.0)
@@ -2244,9 +2614,9 @@ impl BraiseApp {
             .show(ctx, |ui| {
                 ScrollArea::vertical().max_height(ctx.content_rect().height() - 120.0).show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Moteur").strong());
-                        ui.radio_value(&mut self.settings.integrated, true, "Intégré (Braise lance le modèle)");
-                        ui.radio_value(&mut self.settings.integrated, false, "Serveur externe (LM Studio, Ollama…)");
+                        ui.label(RichText::new(tr("Moteur")).strong());
+                        ui.radio_value(&mut self.settings.integrated, true, tr("Intégré (Braise lance le modèle)"));
+                        ui.radio_value(&mut self.settings.integrated, false, tr("Serveur externe (LM Studio, Ollama…)"));
                     });
                     ui.separator();
                     if self.settings.integrated {
@@ -2255,9 +2625,13 @@ impl BraiseApp {
                         self.external_section(ui);
                     }
                     ui.separator();
+                    self.diag_section(ui, ctx);
+                    ui.separator();
                     self.voice_section(ui, ctx);
                     ui.separator();
                     self.coding_section(ui);
+                    ui.separator();
+                    self.mcp_section(ui, ctx);
                     ui.separator();
                     self.rag_section(ui, ctx);
                     ui.separator();
@@ -2266,16 +2640,49 @@ impl BraiseApp {
                     self.install_section(ui);
                     ui.separator();
                     egui::Grid::new("general_grid").num_columns(2).spacing([12.0, 10.0]).show(ui, |ui| {
-                        ui.label("Température");
+                        ui.label(tr("Thème"));
+                        let before_theme = self.settings.theme.clone();
+                        egui::ComboBox::from_id_salt("theme")
+                            .selected_text(tr(theme::label(&self.settings.theme)))
+                            .show_ui(ui, |ui| {
+                                for t in theme::THEMES {
+                                    ui.selectable_value(&mut self.settings.theme, t.key.to_string(), tr(t.label));
+                                }
+                            });
+                        if self.settings.theme != before_theme {
+                            theme::apply(ctx, &self.settings.theme);
+                        }
+                        ui.end_row();
+                        // Libellé dans les deux langues : on le retrouve même si l'interface est dans la mauvaise langue
+                        ui.label("Langue de l'interface / Interface language");
+                        let before_lang = self.settings.lang.clone();
+                        let lang_label = |k: &str| match k {
+                            "fr" => "Français",
+                            "en" => "English",
+                            _ => tr("Automatique (langue du système)"),
+                        };
+                        egui::ComboBox::from_id_salt("ui_lang")
+                            .selected_text(lang_label(&self.settings.lang))
+                            .show_ui(ui, |ui| {
+                                for k in ["auto", "fr", "en"] {
+                                    ui.selectable_value(&mut self.settings.lang, k.to_string(), lang_label(k));
+                                }
+                            });
+                        if self.settings.lang != before_lang {
+                            self.settings.save();
+                            i18n::init(&self.settings.lang);
+                        }
+                        ui.end_row();
+                        ui.label(tr("Température"));
                         ui.add(egui::Slider::new(&mut self.settings.temperature, 0.0..=1.5));
                         ui.end_row();
-                        ui.label("Étapes max par demande");
+                        ui.label(tr("Étapes max par demande"));
                         ui.add(egui::DragValue::new(&mut self.settings.max_steps).range(1..=500));
                         ui.end_row();
-                        ui.label("Dossier de travail");
+                        ui.label(tr("Dossier de travail"));
                         ui.horizontal(|ui| {
                             ui.add(TextEdit::singleline(&mut self.settings.working_dir).desired_width(300.0));
-                            if ui.small_button("Parcourir…").clicked() {
+                            if ui.small_button(tr("Parcourir…")).clicked() {
                                 if let Some(p) = rfd::FileDialog::new().pick_folder() {
                                     self.settings.working_dir = p.display().to_string();
                                 }
@@ -2286,9 +2693,13 @@ impl BraiseApp {
                 });
             });
         if self.settings != before {
-            if self.settings.working_dir != before.working_dir {
-                self.history.clear();
+            if self.settings.working_dir != before.working_dir || self.settings.mcp_enabled != before.mcp_enabled {
+                if self.settings.working_dir != before.working_dir {
+                    self.history.clear();
+                }
+                mcp::connect_all(self.cwd(), self.settings.mcp_enabled, Some(ctx.clone()));
             }
+            tools::set_trusted_mcp(self.settings.mcp_trusted.clone());
             let s = &self.settings;
             if let Some(rt) = &self.voice {
                 rt.set_modes(s.voice_ptt, s.voice_barge_in);
@@ -2314,24 +2725,205 @@ impl BraiseApp {
         self.show_settings = open;
     }
 
+    fn diag_section(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.label(RichText::new(tr("Tester mon installation")).strong().color(pal().accent));
+        let report = self.diag.lock().unwrap().clone();
+        ui.horizontal(|ui| {
+            let base = if self.settings.integrated { self.engine.base_url() } else { Some(self.settings.base_url.clone()) };
+            let can = base.is_some() && !report.running;
+            if ui
+                .add_enabled(can, egui::Button::new(tr("🩺 Lancer le test")))
+                .on_hover_text(i18n::pick(
+                    "Mesure la vitesse, vérifie que le modèle sait utiliser les outils (indispensable pour coder),\n\
+                     contrôle le contexte réel et le chargement sur la carte graphique. Environ 30 secondes.",
+                    "Measures speed, checks that the model can use tools (essential for coding),\n\
+                     verifies the real context size and loading on the graphics card. About 30 seconds.",
+                ))
+                .clicked()
+            {
+                let log = self.settings.integrated.then(|| self.engine.log_text());
+                diag::run(self.client(), base.clone().unwrap_or_default(), self.settings.ctx_size, log, self.diag.clone(), ctx.clone());
+            }
+            if base.is_none() {
+                ui.label(RichText::new(tr("démarre d'abord le moteur")).color(pal().weak).small());
+            }
+            if report.running {
+                ui.spinner();
+            }
+            if !report.step.is_empty() {
+                ui.label(RichText::new(&report.step).color(pal().weak));
+            }
+        });
+        for l in &report.lines {
+            let (icon, color) = match l.level {
+                diag::Level::Ok => ("✅", pal().ok),
+                diag::Level::Warn => ("⚠", pal().run),
+                diag::Level::Bad => ("❌", pal().err),
+                diag::Level::Info => ("ℹ", pal().weak),
+            };
+            ui.horizontal_top(|ui| {
+                ui.label(icon);
+                ui.add(egui::Label::new(RichText::new(&l.text).color(color)).wrap());
+            });
+        }
+    }
+
+    fn mcp_section(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.label(RichText::new(tr("Connecteurs (MCP)")).strong().color(pal().accent));
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.settings.mcp_enabled, tr("Activer les connecteurs"))
+                .on_hover_text(tr("Braise lance les serveurs MCP configurés et donne leurs outils au modèle."));
+            if ui.small_button(tr("↻ Reconnecter")).clicked() {
+                mcp::connect_all(self.cwd(), self.settings.mcp_enabled, Some(ctx.clone()));
+            }
+        });
+        ui.label(
+            RichText::new(i18n::pick(
+                "MCP est le standard de connecteurs de Claude Code et Claude Desktop : GitHub, bases de données, \
+                 navigateur, documentation… Chaque connecteur actif ajoute ses outils à la mémoire du modèle : \
+                 n'active que ceux qui servent.",
+                "MCP is the connector standard of Claude Code and Claude Desktop: GitHub, databases, \
+                 browser, documentation… Each active connector adds its tools to the model's memory: \
+                 only enable the ones you need.",
+            ))
+            .color(pal().weak)
+            .small(),
+        );
+        let statuses = mcp::status();
+        if statuses.is_empty() {
+            ui.label(RichText::new(tr("Aucun connecteur configuré.")).color(pal().weak).italics());
+        }
+        let mut trust_changed = false;
+        for s in &statuses {
+            ui.horizontal(|ui| {
+                let (txt, color) = match &s.state {
+                    mcp::State::Connecting => (tr("⏳ connexion…").to_string(), pal().run),
+                    mcp::State::Ready { tools } => (tr("✅ {n} outil(s)").replace("{n}", &tools.to_string()), pal().ok),
+                    mcp::State::Error(_) => (tr("❌ erreur").to_string(), pal().err),
+                    mcp::State::Disabled => (tr("désactivé").to_string(), pal().weak),
+                };
+                ui.label(RichText::new(&s.name).strong());
+                if s.project {
+                    ui.label(RichText::new(tr("projet")).color(pal().weak).small());
+                }
+                let r = ui.label(RichText::new(txt).color(color));
+                match &s.state {
+                    mcp::State::Error(e) => {
+                        r.on_hover_text(e);
+                    }
+                    mcp::State::Ready { .. } => {
+                        r.on_hover_text(s.tool_names.join("\n"));
+                    }
+                    _ => {}
+                }
+                if matches!(s.state, mcp::State::Ready { .. }) {
+                    let mut trusted = self.settings.mcp_trusted.contains(&s.name);
+                    if ui
+                        .checkbox(&mut trusted, tr("sans demander"))
+                        .on_hover_text(i18n::pick(
+                            "Ses outils s'exécutent sans validation, y compris en mode Autonome.\n\
+                             Sinon : validation à chaque appel, et refus automatique en mode Autonome.",
+                            "Its tools run without approval, including in Autonomous mode.\n\
+                             Otherwise: approval on every call, and automatic refusal in Autonomous mode.",
+                        ))
+                        .changed()
+                    {
+                        if trusted {
+                            self.settings.mcp_trusted.push(s.name.clone());
+                        } else {
+                            self.settings.mcp_trusted.retain(|n| n != &s.name);
+                        }
+                        trust_changed = true;
+                    }
+                }
+            });
+            if let mcp::State::Error(e) = &s.state {
+                ui.label(RichText::new(format!("   {e}")).color(pal().err).small());
+            }
+        }
+        if trust_changed {
+            tools::set_trusted_mcp(self.settings.mcp_trusted.clone());
+        }
+        ui.horizontal(|ui| {
+            let open = |p: PathBuf| {
+                if let Ok(p) = mcp::ensure_config_file(&p) {
+                    let editor = if cfg!(windows) { "notepad.exe" } else { "xdg-open" };
+                    let _ = std::process::Command::new(editor).arg(p).spawn();
+                }
+            };
+            if ui
+                .button(tr("Configuration globale"))
+                .on_hover_text(mcp::global_config_path().display().to_string())
+                .clicked()
+            {
+                open(mcp::global_config_path());
+            }
+            if ui
+                .button(tr("Configuration du projet"))
+                .on_hover_text(mcp::project_config_path(&self.cwd()).display().to_string())
+                .clicked()
+            {
+                open(mcp::project_config_path(&self.cwd()));
+            }
+            ui.label(RichText::new(tr("puis « ↻ Reconnecter »")).color(pal().weak).small());
+        });
+        ui.label(RichText::new(tr("Ajout en un clic :")).color(pal().weak).small());
+        let mut added = None;
+        ui.horizontal_wrapped(|ui| {
+            for (name, desc, cmd, args, needs) in mcp::PRESETS {
+                let present = statuses.iter().any(|s| s.name == *name);
+                if ui
+                    .add_enabled(!present, egui::Button::new(format!("+ {name}")).small())
+                    .on_hover_text(
+                        tr("{desc}\nCommande : {cmd}\nNécessite : {needs}")
+                            .replace("{desc}", tr(*desc))
+                            .replace("{cmd}", &format!("{cmd} {}", args.join(" ")))
+                            .replace("{needs}", needs),
+                    )
+                    .clicked()
+                {
+                    added = Some(mcp::add_to_global(name, cmd, args));
+                }
+            }
+        });
+        match added {
+            Some(Ok(())) => {
+                mcp::connect_all(self.cwd(), self.settings.mcp_enabled, Some(ctx.clone()));
+            }
+            Some(Err(e)) => self.entries.push(Entry::Error(tr("Ajout du connecteur impossible : {e}").replace("{e}", &e.to_string()))),
+            None => {}
+        }
+    }
+
     fn coding_section(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Codage : qualité du code").strong().color(ACCENT));
+        ui.label(RichText::new(tr("Codage : qualité du code")).strong().color(pal().accent));
+        ui.checkbox(
+            &mut self.settings.git_checkpoints,
+            tr("Point de sauvegarde Git avant chaque tâche (retour en arrière depuis 🗂 Projet → Modifications)"),
+        )
+        .on_hover_text(i18n::pick(
+            "Seulement si le dossier est un dépôt Git. La sauvegarde ne touche ni à tes branches ni à ton index : \
+             elle est rangée à part (refs/braise/checkpoints). Les 60 dernières sont gardées.",
+            "Only if the folder is a Git repository. The checkpoint touches neither your branches nor your index: \
+             it is stored separately (refs/braise/checkpoints). The last 60 are kept.",
+        ));
+        ui.checkbox(&mut self.settings.notify, tr("Notification Windows quand une tâche de plus de 30 s se termine (fenêtre en arrière-plan)"));
         ui.checkbox(
             &mut self.settings.verify_enabled,
-            "Vérification automatique : après chaque modification, Braise compile / vérifie et fait corriger les erreurs",
+            tr("Vérification automatique : après chaque modification, Braise compile / vérifie et fait corriger les erreurs"),
         );
         let dir = self.settings.working_dir.trim().to_string();
         let detected = tools::detect_verify_cmd(&self.cwd());
         egui::Grid::new("coding_grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-            ui.label("Commande pour ce projet");
+            ui.label(tr("Commande pour ce projet"));
             let mut cmd = self.settings.verify_cmds.get(&dir).cloned().unwrap_or_default();
             let hint = match &detected {
                 Some(d) => format!("auto : {d}"),
-                None => "aucune détectée (ex. : cargo test, npm test…)".into(),
+                None => tr("aucune détectée (ex. : cargo test, npm test…)").into(),
             };
             if ui
                 .add(TextEdit::singleline(&mut cmd).hint_text(hint).desired_width(340.0))
-                .on_hover_text(format!("Dossier : {dir}\nLaisse vide pour la détection automatique."))
+                .on_hover_text(tr("Dossier : {dir}\nLaisse vide pour la détection automatique.").replace("{dir}", &dir))
                 .changed()
             {
                 if cmd.trim().is_empty() {
@@ -2341,74 +2933,73 @@ impl BraiseApp {
                 }
             }
             ui.end_row();
-            ui.label("Température (code)");
+            ui.label(tr("Température (code)"));
             ui.add(egui::Slider::new(&mut self.settings.code_temperature, 0.0..=1.0))
-                .on_hover_text("Plus bas = code plus prévisible, moins d'inventions. 0,2 à 0,3 conseillé.");
+                .on_hover_text(tr("Plus bas = code plus prévisible, moins d'inventions. 0,2 à 0,3 conseillé."));
             ui.end_row();
         });
         let fmt = tools::detect_format_cmd(&self.cwd());
         ui.checkbox(
             &mut self.settings.format_enabled,
-            format!(
-                "Formatage automatique du code modifié{}",
-                match &fmt {
+            tr("Formatage automatique du code modifié{fmt}").replace(
+                "{fmt}",
+                &match &fmt {
                     Some(c) => format!(" ({})", c.replace(" {files}", "")),
-                    None => " (aucun formateur détecté pour ce projet)".into(),
-                }
+                    None => tr(" (aucun formateur détecté pour ce projet)").into(),
+                },
             ),
         );
         ui.checkbox(
             &mut self.settings.repo_map,
-            "Carte du dépôt : donner au modèle la liste des fichiers et de leurs fonctions (≈ 2 000 tokens)",
+            tr("Carte du dépôt : donner au modèle la liste des fichiers et de leurs fonctions (≈ 2 000 tokens)"),
         )
-        .on_hover_text("Le modèle voit l'architecture d'un coup d'œil au lieu de lire des dizaines de fichiers.");
+        .on_hover_text(tr("Le modèle voit l'architecture d'un coup d'œil au lieu de lire des dizaines de fichiers."));
         ui.checkbox(
             &mut self.settings.review_enabled,
-            "Relecture critique : en fin de tâche, une session neuve relit le diff et signale les vrais bugs",
+            tr("Relecture critique : en fin de tâche, une session neuve relit le diff et signale les vrais bugs"),
         );
         ui.label(
-            RichText::new("Astuce : pour une grosse tâche, active « 🗺 Plan » sous la zone de saisie. Chaque étape tourne alors dans une session neuve.")
-                .color(WEAK)
+            RichText::new(tr("Astuce : pour une grosse tâche, active « 🗺 Plan » sous la zone de saisie. Chaque étape tourne alors dans une session neuve."))
+                .color(pal().weak)
                 .small(),
         );
     }
 
     fn rag_section(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.label(RichText::new("Recherche par le sens dans le projet (onglet Codage)").strong().color(ACCENT));
+        ui.label(RichText::new(tr("Recherche par le sens dans le projet (onglet Codage)")).strong().color(pal().accent));
         ui.checkbox(
             &mut self.settings.rag_enabled,
-            "Activer : Braise retrouve le code pertinent même sans connaître les noms exacts",
+            tr("Activer : Braise retrouve le code pertinent même sans connaître les noms exacts"),
         );
         let st = rag::status();
         egui::Grid::new("rag_grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-            ui.label("Modèle");
-            let cur = rag::model(&self.settings.rag_model).label;
+            ui.label(tr("Modèle"));
+            let cur = tr(rag::model(&self.settings.rag_model).label);
             egui::ComboBox::from_id_salt("rag_model").width(380.0).selected_text(cur).show_ui(ui, |ui| {
                 for m in rag::MODELS {
-                    ui.selectable_value(&mut self.settings.rag_model, m.key.to_string(), m.label);
+                    ui.selectable_value(&mut self.settings.rag_model, m.key.to_string(), tr(m.label));
                 }
             });
             ui.end_row();
             ui.label("");
-            ui.checkbox(&mut self.settings.rag_gpu, "Utiliser la carte graphique (plus rapide, prend de la VRAM)");
+            ui.checkbox(&mut self.settings.rag_gpu, tr("Utiliser la carte graphique (plus rapide, prend de la VRAM)"));
             ui.end_row();
         });
         ui.horizontal(|ui| {
             if !rag::installed(&self.settings.rag_model) {
-                ui.label(RichText::new("Modèle non installé").color(RUN));
-                if ui.add_enabled(!st.busy, egui::Button::new("Télécharger")).clicked() {
+                ui.label(RichText::new(tr("Modèle non installé")).color(pal().run));
+                if ui.add_enabled(!st.busy, egui::Button::new(tr("Télécharger"))).clicked() {
                     rag::install_model(&self.settings.rag_model, ctx);
                 }
             } else {
-                ui.label(RichText::new("✔ installé").color(OK));
+                ui.label(RichText::new(tr("✔ installé")).color(pal().ok));
                 let dir = self.cwd();
                 if ui
-                    .add_enabled(!st.busy && dir.is_dir(), egui::Button::new("Indexer le projet"))
-                    .on_hover_text(format!(
-                        "Analyse {} (seuls les fichiers modifiés sont recalculés ensuite).\n\
-                         Sinon, l'index est mis à jour automatiquement à la première recherche.",
-                        dir.display()
-                    ))
+                    .add_enabled(!st.busy && dir.is_dir(), egui::Button::new(tr("Indexer le projet")))
+                    .on_hover_text(
+                        tr("Analyse {dir} (seuls les fichiers modifiés sont recalculés ensuite).\nSinon, l'index est mis à jour automatiquement à la première recherche.")
+                            .replace("{dir}", &dir.display().to_string()),
+                    )
                     .clicked()
                 {
                     rag::index_in_background(dir, self.settings.rag_model.clone(), self.settings.rag_gpu, ctx);
@@ -2418,8 +3009,8 @@ impl BraiseApp {
         if st.busy {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(RichText::new(&st.what).color(RUN));
-                if ui.small_button("Annuler").clicked() {
+                ui.label(RichText::new(&st.what).color(pal().run));
+                if ui.small_button(tr("Annuler")).clicked() {
                     rag::cancel();
                 }
             });
@@ -2428,31 +3019,31 @@ impl BraiseApp {
                 let text = if st.total > 100_000 {
                     format!("{} / {}", engine::fmt_size(st.done as u64), engine::fmt_size(st.total as u64))
                 } else {
-                    format!("{} / {} morceaux", st.done, st.total)
+                    tr("{done} / {total} morceaux").replace("{done}", &st.done.to_string()).replace("{total}", &st.total.to_string())
                 };
                 ui.add(egui::ProgressBar::new(f).text(text));
             }
         } else if let Some(e) = &st.error {
-            ui.add(egui::Label::new(RichText::new(format!("✖ {e}")).color(ERR)).wrap());
+            ui.add(egui::Label::new(RichText::new(format!("✖ {e}")).color(pal().err)).wrap());
         } else if !st.summary.is_empty() {
-            ui.label(RichText::new(&st.summary).color(WEAK).small());
+            ui.label(RichText::new(&st.summary).color(pal().weak).small());
         }
     }
 
     fn memory_section(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Mémoire personnelle").strong().color(ACCENT));
+        ui.label(RichText::new(tr("Mémoire personnelle")).strong().color(pal().accent));
         let mem = tools::memory();
         let n = mem.lines().filter(|l| l.trim_start().starts_with("- ")).count();
         ui.label(
             RichText::new(if n == 0 {
-                "Vide. Dis par exemple « retiens que je code surtout en Rust » et Braise s'en souviendra dans toutes les conversations.".to_string()
+                tr("Vide. Dis par exemple « retiens que je code surtout en Rust » et Braise s'en souviendra dans toutes les conversations.").to_string()
             } else {
-                format!("Braise se souvient de {n} chose(s) à ton sujet, dans toutes les conversations.")
+                tr("Braise se souvient de {n} chose(s) à ton sujet, dans toutes les conversations.").replace("{n}", &n.to_string())
             })
-            .color(WEAK),
+            .color(pal().weak),
         );
         ui.horizontal(|ui| {
-            if ui.button("Ouvrir / modifier").on_hover_text(tools::memory_path().display().to_string()).clicked() {
+            if ui.button(tr("Ouvrir / modifier")).on_hover_text(tools::memory_path().display().to_string()).clicked() {
                 let p = tools::memory_path();
                 if !p.is_file() {
                     if let Some(d) = p.parent() {
@@ -2467,96 +3058,96 @@ impl BraiseApp {
     }
 
     fn install_section(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Installation et mises à jour").strong().color(ACCENT));
+        ui.label(RichText::new(tr("Installation et mises à jour")).strong().color(pal().accent));
         let installed = update::has_start_menu_link();
         ui.horizontal(|ui| {
-            ui.checkbox(&mut self.desktop_link, "Raccourci sur le Bureau");
-            let label = if installed { "Réinstaller / réparer les raccourcis" } else { "Installer Braise sur ce PC" };
+            ui.checkbox(&mut self.desktop_link, tr("Raccourci sur le Bureau"));
+            let label = if installed { tr("Réinstaller / réparer les raccourcis") } else { tr("Installer Braise sur ce PC") };
             if ui
                 .button(label)
-                .on_hover_text(format!(
-                    "Copie Braise dans {} et l'ajoute au menu Démarrer.",
-                    update::install_dir().display()
-                ))
+                .on_hover_text(
+                    tr("Copie Braise dans {dir} et l'ajoute au menu Démarrer.")
+                        .replace("{dir}", &update::install_dir().display().to_string()),
+                )
                 .clicked()
             {
                 self.install_msg = Some(match update::install_on_pc(self.desktop_link) {
-                    Ok(p) => Ok(format!("Installé : {}. Braise est dans le menu Démarrer.", p.display())),
+                    Ok(p) => Ok(tr("Installé : {path}. Braise est dans le menu Démarrer.").replace("{path}", &p.display().to_string())),
                     Err(e) => Err(e),
                 });
             }
         });
         if installed {
-            ui.label(RichText::new("✔ Braise est dans le menu Démarrer.").color(OK).small());
+            ui.label(RichText::new(tr("✔ Braise est dans le menu Démarrer.")).color(pal().ok).small());
         }
         ui.horizontal(|ui| {
-            ui.checkbox(&mut self.settings.update_check, "Vérifier les mises à jour au démarrage");
-            if ui.add_enabled(self.update_rx.is_none(), egui::Button::new("Vérifier maintenant").small()).clicked() {
+            ui.checkbox(&mut self.settings.update_check, tr("Vérifier les mises à jour au démarrage"));
+            if ui.add_enabled(self.update_rx.is_none(), egui::Button::new(tr("Vérifier maintenant")).small()).clicked() {
                 self.check_updates(true);
             }
-            ui.label(RichText::new(format!("Version {}", update::VERSION)).color(WEAK).small());
+            ui.label(RichText::new(format!("Version {}", update::VERSION)).color(pal().weak).small());
         });
         match &self.install_msg {
             Some(Ok(m)) => {
-                ui.label(RichText::new(m).color(OK).small());
+                ui.label(RichText::new(m).color(pal().ok).small());
             }
             Some(Err(e)) => {
-                ui.add(egui::Label::new(RichText::new(e).color(ERR).small()).wrap());
+                ui.add(egui::Label::new(RichText::new(e).color(pal().err).small()).wrap());
             }
             None => {}
         }
     }
 
     fn voice_section(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.label(RichText::new("Mode vocal").strong().color(ACCENT));
+        ui.label(RichText::new(tr("Mode vocal")).strong().color(pal().accent));
         let miss = voice::missing(&self.settings.stt_model, &self.settings.tts_voice);
         if miss.is_empty() {
-            ui.label(RichText::new("Prêt : reconnaissance (whisper.cpp) et synthèse (Piper) installées.").color(OK));
+            ui.label(RichText::new(tr("Prêt : reconnaissance (whisper.cpp) et synthèse (Piper) installées.")).color(pal().ok));
         } else {
-            ui.label(RichText::new(format!("À installer : {}", miss.join(", "))).color(RUN));
+            ui.label(RichText::new(tr("À installer : {list}").replace("{list}", &miss.join(", "))).color(pal().run));
         }
-        let pick = |ui: &mut egui::Ui, id: &str, value: &mut String, options: &[(&str, &str)]| {
+        let pick = |ui: &mut egui::Ui, id: &str, value: &mut String, options: &[(&str, &'static str)]| {
             let current = options
                 .iter()
                 .find(|(k, _)| *k == value.as_str())
-                .map(|(_, l)| l.to_string())
+                .map(|(_, l)| tr(l).to_string())
                 .unwrap_or(value.clone());
             egui::ComboBox::from_id_salt(id)
                 .width(300.0)
                 .selected_text(current)
                 .show_ui(ui, |ui| {
                     for (k, l) in options {
-                        ui.selectable_value(value, k.to_string(), *l);
+                        ui.selectable_value(value, k.to_string(), tr(l));
                     }
                 });
         };
         egui::Grid::new("voice_grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-            ui.label("Reconnaissance");
+            ui.label(tr("Reconnaissance"));
             pick(ui, "stt", &mut self.settings.stt_model, voice::STT_MODELS);
             ui.end_row();
-            ui.label("Langue parlée");
+            ui.label(tr("Langue parlée"));
             pick(ui, "lang", &mut self.settings.voice_lang, voice::LANGS);
             ui.end_row();
-            ui.label("Voix de Braise");
+            ui.label(tr("Voix de Braise"));
             pick(ui, "tts", &mut self.settings.tts_voice, voice::VOICES);
             ui.end_row();
-            ui.label("Vitesse de la voix");
+            ui.label(tr("Vitesse de la voix"));
             ui.add(egui::Slider::new(&mut self.settings.tts_speed, 0.7..=1.5));
             ui.end_row();
-            ui.label("Écoute");
+            ui.label(tr("Écoute"));
             ui.vertical(|ui| {
-                ui.radio_value(&mut self.settings.voice_ptt, false, "Automatique (je détecte quand tu parles)");
-                ui.radio_value(&mut self.settings.voice_ptt, true, "Appuyer pour parler (maintenir Espace)");
+                ui.radio_value(&mut self.settings.voice_ptt, false, tr("Automatique (je détecte quand tu parles)"));
+                ui.radio_value(&mut self.settings.voice_ptt, true, tr("Appuyer pour parler (maintenir Espace)"));
             });
             ui.end_row();
             ui.label("");
-            ui.checkbox(&mut self.settings.voice_barge_in, "J'ai un casque : je peux couper Braise en parlant")
-                .on_hover_text("Sans casque, le micro entend Braise parler : laisse décoché.");
+            ui.checkbox(&mut self.settings.voice_barge_in, tr("J'ai un casque : je peux couper Braise en parlant"))
+                .on_hover_text(tr("Sans casque, le micro entend Braise parler : laisse décoché."));
             ui.end_row();
         });
         match self.voice_inst.state() {
             voice::InstallState::Busy { what, done, total } => {
-                ui.label(RichText::new(&what).color(RUN));
+                ui.label(RichText::new(&what).color(pal().run));
                 if total > 0 {
                     let f = done as f32 / total as f32;
                     ui.add(egui::ProgressBar::new(f).text(format!(
@@ -2568,18 +3159,18 @@ impl BraiseApp {
                 } else {
                     ui.spinner();
                 }
-                if ui.button("Annuler").clicked() {
+                if ui.button(tr("Annuler")).clicked() {
                     self.voice_inst.cancel();
                 }
             }
             voice::InstallState::Error(e) => {
-                ui.add(egui::Label::new(RichText::new(format!("✖ {e}")).color(ERR)).wrap());
+                ui.add(egui::Label::new(RichText::new(format!("✖ {e}")).color(pal().err)).wrap());
             }
             voice::InstallState::Idle => {}
         }
         if !miss.is_empty()
             && ui
-                .add_enabled(!self.voice_inst.is_busy(), egui::Button::new("Installer le mode vocal"))
+                .add_enabled(!self.voice_inst.is_busy(), egui::Button::new(tr("Installer le mode vocal")))
                 .clicked()
         {
             self.voice = None;
@@ -2594,7 +3185,7 @@ impl BraiseApp {
         // État courant / progression
         match &state {
             EngineState::Busy { what, done, total } => {
-                ui.label(RichText::new(what).color(RUN));
+                ui.label(RichText::new(what).color(pal().run));
                 if *total > 0 {
                     let f = *done as f32 / *total as f32;
                     ui.add(egui::ProgressBar::new(f).show_percentage().text(format!(
@@ -2606,42 +3197,42 @@ impl BraiseApp {
                 } else {
                     ui.spinner();
                 }
-                if ui.button("Annuler").clicked() {
+                if ui.button(tr("Annuler")).clicked() {
                     self.engine.cancel();
                 }
             }
             EngineState::Starting => {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(RichText::new("Chargement du modèle sur la carte graphique…").color(RUN));
+                    ui.label(RichText::new(tr("Chargement du modèle sur la carte graphique…")).color(pal().run));
                 });
             }
             EngineState::Running { port } => {
-                ui.label(RichText::new(format!("● Moteur prêt (port local {port})")).color(OK));
+                ui.label(RichText::new(tr("● Moteur prêt (port local {port})").replace("{port}", &port.to_string())).color(pal().ok));
             }
             EngineState::Error(e) => {
-                ui.add(egui::Label::new(RichText::new(format!("✖ {e}")).color(ERR)).wrap());
+                ui.add(egui::Label::new(RichText::new(format!("✖ {e}")).color(pal().err)).wrap());
             }
             EngineState::Idle => {
-                ui.label(RichText::new("Moteur arrêté").color(WEAK));
+                ui.label(RichText::new(tr("Moteur arrêté")).color(pal().weak));
             }
         }
         ui.add_space(6.0);
 
         // Étape 1 : llama.cpp
-        ui.label(RichText::new("1. Moteur llama.cpp (Vulkan : AMD, NVIDIA, Intel)").strong().color(ACCENT));
+        ui.label(RichText::new(tr("1. Moteur llama.cpp (Vulkan : AMD, NVIDIA, Intel)")).strong().color(pal().accent));
         ui.horizontal(|ui| {
             match engine::installed_version() {
                 Some(v) if engine::server_exe().is_some() => {
-                    ui.label(RichText::new(format!("Installé ({v})")).color(OK));
-                    if ui.add_enabled(!busy, egui::Button::new("Mettre à jour").small()).clicked() {
+                    ui.label(RichText::new(tr("Installé ({v})").replace("{v}", &v)).color(pal().ok));
+                    if ui.add_enabled(!busy, egui::Button::new(tr("Mettre à jour")).small()).clicked() {
                         self.engine.stop();
                         self.engine.install_llama(ctx);
                     }
                 }
                 _ => {
-                    ui.label(RichText::new("Non installé").color(ERR));
-                    if ui.add_enabled(!busy, egui::Button::new("Installer (≈ 50 Mo)")).clicked() {
+                    ui.label(RichText::new(tr("Non installé")).color(pal().err));
+                    if ui.add_enabled(!busy, egui::Button::new(tr("Installer (≈ 50 Mo)"))).clicked() {
                         self.engine.install_llama(ctx);
                     }
                 }
@@ -2650,15 +3241,15 @@ impl BraiseApp {
         ui.add_space(8.0);
 
         // Étape 2 : modèle
-        ui.label(RichText::new("2. Modèle").strong().color(ACCENT));
+        ui.label(RichText::new(tr("2. Modèle")).strong().color(pal().accent));
         let current = PathBuf::from(&self.settings.model_path);
         if current.is_file() {
-            ui.label(RichText::new(format!("Choisi : {}", current.display())).color(OK).small());
+            ui.label(RichText::new(tr("Choisi : {path}").replace("{path}", &current.display().to_string())).color(pal().ok).small());
         } else {
-            ui.label(RichText::new("Aucun modèle choisi").color(ERR));
+            ui.label(RichText::new(tr("Aucun modèle choisi")).color(pal().err));
         }
         ui.horizontal(|ui| {
-            ui.label("Déjà sur ton PC :");
+            ui.label(tr("Déjà sur ton PC :"));
             egui::ComboBox::from_id_salt("local_models")
                 .width(330.0)
                 .selected_text(
@@ -2666,7 +3257,7 @@ impl BraiseApp {
                 )
                 .show_ui(ui, |ui| {
                     if self.local_models.is_empty() {
-                        ui.label("(aucun fichier .gguf trouvé)");
+                        ui.label(tr("(aucun fichier .gguf trouvé)"));
                     }
                     for (p, size) in &self.local_models {
                         let label = format!(
@@ -2678,30 +3269,30 @@ impl BraiseApp {
                             .on_hover_text(p.display().to_string());
                     }
                 });
-            if ui.small_button("↻").on_hover_text("Rechercher à nouveau").clicked() {
+            if ui.small_button("↻").on_hover_text(tr("Rechercher à nouveau")).clicked() {
                 self.local_models = engine::local_models();
             }
-            if ui.small_button("Fichier…").clicked() {
-                if let Some(p) = rfd::FileDialog::new().add_filter("Modèle GGUF", &["gguf"]).pick_file() {
+            if ui.small_button(tr("Fichier…")).clicked() {
+                if let Some(p) = rfd::FileDialog::new().add_filter(tr("Modèle GGUF"), &["gguf"]).pick_file() {
                     self.settings.model_path = p.display().to_string();
                 }
             }
         });
         ui.add_space(4.0);
-        ui.label(RichText::new("ou télécharger depuis Hugging Face :").color(WEAK));
+        ui.label(RichText::new(tr("ou télécharger depuis Hugging Face :")).color(pal().weak));
         ui.horizontal(|ui| {
-            ui.label("Dépôt");
+            ui.label(tr("Dépôt"));
             ui.add(TextEdit::singleline(&mut self.settings.hf_repo).desired_width(260.0));
-            if ui.small_button("Lister les fichiers").clicked() {
+            if ui.small_button(tr("Lister les fichiers")).clicked() {
                 self.engine.fetch_remote_files(&self.settings.hf_repo, ctx);
             }
         });
         let (files, err) = self.engine.remote_files();
         if let Some(e) = err {
-            ui.label(RichText::new(e).color(ERR).small());
+            ui.label(RichText::new(e).color(pal().err).small());
         }
         ui.horizontal(|ui| {
-            ui.label("Fichier");
+            ui.label(tr("Fichier"));
             let size = files.iter().find(|f| f.name == self.settings.hf_file).map(|f| f.size);
             egui::ComboBox::from_id_salt("remote_files")
                 .width(330.0)
@@ -2711,7 +3302,7 @@ impl BraiseApp {
                 })
                 .show_ui(ui, |ui| {
                     if files.is_empty() {
-                        ui.label("(clique sur « Lister les fichiers »)");
+                        ui.label(tr("(clique sur « Lister les fichiers »)"));
                     }
                     for f in &files {
                         ui.selectable_value(
@@ -2721,38 +3312,40 @@ impl BraiseApp {
                         );
                     }
                 });
-            if ui.add_enabled(!busy, egui::Button::new("Télécharger")).clicked() {
+            if ui.add_enabled(!busy, egui::Button::new(tr("Télécharger"))).clicked() {
                 self.engine.stop();
                 self.engine.download_model(&self.settings.hf_repo, &self.settings.hf_file, ctx);
             }
         });
         ui.label(
-            RichText::new(
+            RichText::new(i18n::pick(
                 "Pour une carte 20 Go (RX 7900 XT) : UD-Q4_K_M (16,6 Go) tient entièrement en VRAM. \
                  Le téléchargement reprend où il s'est arrêté si tu l'interromps.",
-            )
-            .color(WEAK)
+                "For a 20 GB card (RX 7900 XT): UD-Q4_K_M (16.6 GB) fits entirely in VRAM. \
+                 The download resumes where it stopped if you interrupt it.",
+            ))
+            .color(pal().weak)
             .small(),
         );
 
         // Vision
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.checkbox(&mut self.settings.vision, "Vision (le modèle peut lire tes images)");
+            ui.checkbox(&mut self.settings.vision, tr("Vision (le modèle peut lire tes images)"));
             match self.mmproj() {
                 Some(p) => {
-                    ui.label(RichText::new("✔ installée").color(OK)).on_hover_text(p.display().to_string());
+                    ui.label(RichText::new(tr("✔ installée")).color(pal().ok)).on_hover_text(p.display().to_string());
                 }
                 None if self.settings.vision => {
                     if ui
-                        .add_enabled(!busy, egui::Button::new("Télécharger la vision (610 Mo)").small())
-                        .on_hover_text("Fichier mmproj-F16.gguf du dépôt choisi ci-dessus")
+                        .add_enabled(!busy, egui::Button::new(tr("Télécharger la vision (610 Mo)")).small())
+                        .on_hover_text(tr("Fichier mmproj-F16.gguf du dépôt choisi ci-dessus"))
                         .clicked()
                     {
                         self.engine.stop();
                         self.engine.download_model(&self.settings.hf_repo, "mmproj-F16.gguf", ctx);
                     }
-                    if ui.small_button("Fichier…").on_hover_text("Choisir un fichier mmproj .gguf").clicked() {
+                    if ui.small_button(tr("Fichier…")).on_hover_text(tr("Choisir un fichier mmproj .gguf")).clicked() {
                         if let Some(p) = rfd::FileDialog::new().add_filter("mmproj GGUF", &["gguf"]).pick_file() {
                             self.settings.mmproj_path = p.display().to_string();
                         }
@@ -2762,22 +3355,22 @@ impl BraiseApp {
             }
         });
         ui.label(
-            RichText::new("La vision occupe ≈ 0,6 Go de mémoire vidéo en plus. Redémarre le moteur après l'avoir activée.")
-                .color(WEAK)
+            RichText::new(tr("La vision occupe ≈ 0,6 Go de mémoire vidéo en plus. Redémarre le moteur après l'avoir activée."))
+                .color(pal().weak)
                 .small(),
         );
         ui.add_space(8.0);
 
         // Étape 3 : lancement
-        ui.label(RichText::new("3. Lancement").strong().color(ACCENT));
+        ui.label(RichText::new(tr("3. Lancement")).strong().color(pal().accent));
         egui::Grid::new("engine_grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-            ui.label("Contexte (tokens)");
+            ui.label(tr("Contexte (tokens)"));
             ui.horizontal(|ui| {
                 ui.add(egui::DragValue::new(&mut self.settings.ctx_size).range(2048..=262144).speed(512));
                 for (label, n) in [("32k", 32768u32), ("48k", 49152), ("64k", 65536)] {
                     if ui
                         .selectable_label(self.settings.ctx_size == n, label)
-                        .on_hover_text("Plus de contexte = mémoire du modèle plus grande, mais plus de VRAM")
+                        .on_hover_text(tr("Plus de contexte = mémoire du modèle plus grande, mais plus de VRAM"))
                         .clicked()
                     {
                         self.settings.ctx_size = n;
@@ -2786,21 +3379,24 @@ impl BraiseApp {
             });
             ui.end_row();
             ui.label("");
-            ui.checkbox(&mut self.settings.kv_quant, "Compresser le cache (≈ 2× plus de contexte pour la même VRAM)")
-                .on_hover_text(
+            ui.checkbox(&mut self.settings.kv_quant, tr("Compresser le cache (≈ 2× plus de contexte pour la même VRAM)"))
+                .on_hover_text(i18n::pick(
                     "Cache KV en 8 bits + flash attention. Perte de qualité négligeable.\n\
                      Avec 20 Go de VRAM, permet environ 64k tokens de contexte au lieu de 32k.\n\
                      Si le moteur refuse de démarrer, décoche cette option.",
-                );
+                    "8-bit KV cache + flash attention. Negligible quality loss.\n\
+                     With 20 GB of VRAM, allows about 64k tokens of context instead of 32k.\n\
+                     If the engine refuses to start, uncheck this option.",
+                ));
             ui.end_row();
-            ui.label("Accélération");
+            ui.label(tr("Accélération"));
             ui.horizontal(|ui| {
                 let draft = engine::find_draft(&PathBuf::from(&self.settings.model_path));
                 let label = |k: &str| match k {
-                    "draft" => "Brouillon (dspark)",
-                    "ngram" => "Répétitions (ngram)",
-                    "off" => "Aucune",
-                    _ => "Automatique",
+                    "draft" => tr("Brouillon (dspark)"),
+                    "ngram" => tr("Répétitions (ngram)"),
+                    "off" => tr("Aucune"),
+                    _ => tr("Automatique"),
                 };
                 egui::ComboBox::from_id_salt("spec_mode")
                     .selected_text(label(&self.settings.spec_mode))
@@ -2810,21 +3406,26 @@ impl BraiseApp {
                         }
                     })
                     .response
-                    .on_hover_text(
+                    .on_hover_text(i18n::pick(
                         "Décodage spéculatif : un brouillon propose plusieurs tokens, le modèle les valide d'un coup.\n\
                          • Brouillon : petit modèle dspark (0,5 Go), génération souvent 1,5 à 2,5× plus rapide.\n\
                          • Répétitions : sans modèle en plus, accélère surtout la réécriture de code.\n\
                          • Automatique : le brouillon s'il est installé, sinon les répétitions.\n\
                          Redémarre le moteur après un changement. S'il refuse de démarrer, choisis « Aucune ».",
-                    );
+                        "Speculative decoding: a draft proposes several tokens, the model validates them at once.\n\
+                         • Draft: small dspark model (0.5 GB), generation often 1.5 to 2.5× faster.\n\
+                         • Repetitions: no extra model, mostly speeds up code rewriting.\n\
+                         • Automatic: the draft if installed, otherwise repetitions.\n\
+                         Restart the engine after a change. If it refuses to start, choose “None”.",
+                    ));
                 match draft {
                     Some(_) => {
-                        ui.label(RichText::new("✅ brouillon installé").color(OK).small());
+                        ui.label(RichText::new(tr("✅ brouillon installé")).color(pal().ok).small());
                     }
                     None => {
                         if ui
-                            .add_enabled(!busy, egui::Button::new("Télécharger le brouillon (0,5 Go)").small())
-                            .on_hover_text("Fichier dspark-Inkling-2-Mini-Q8_0.gguf du dépôt unsloth, rangé à côté du modèle.")
+                            .add_enabled(!busy, egui::Button::new(tr("Télécharger le brouillon (0,5 Go)")).small())
+                            .on_hover_text(tr("Fichier dspark-Inkling-2-Mini-Q8_0.gguf du dépôt unsloth, rangé à côté du modèle."))
                             .clicked()
                         {
                             self.engine.stop();
@@ -2834,29 +3435,29 @@ impl BraiseApp {
                 }
             });
             ui.end_row();
-            ui.label("Couches sur le GPU");
+            ui.label(tr("Couches sur le GPU"));
             ui.add(egui::DragValue::new(&mut self.settings.gpu_layers).range(0..=999))
-                .on_hover_text("999 = tout sur la carte graphique. Baisse si la VRAM manque.");
+                .on_hover_text(tr("999 = tout sur la carte graphique. Baisse si la VRAM manque."));
             ui.end_row();
             ui.label("");
-            ui.checkbox(&mut self.settings.autostart, "Démarrer le moteur à l'ouverture de Braise");
+            ui.checkbox(&mut self.settings.autostart, tr("Démarrer le moteur à l'ouverture de Braise"));
             ui.end_row();
         });
         ui.horizontal(|ui| {
             let ready = engine::server_exe().is_some() && current.is_file();
             match state {
                 EngineState::Running { .. } | EngineState::Starting => {
-                    if ui.button("Arrêter le moteur").clicked() {
+                    if ui.button(tr("Arrêter le moteur")).clicked() {
                         self.engine.stop();
                     }
-                    if ui.button("Redémarrer").on_hover_text("Applique les nouveaux réglages").clicked() {
+                    if ui.button(tr("Redémarrer")).on_hover_text(tr("Applique les nouveaux réglages")).clicked() {
                         self.engine.stop();
                         self.start_engine(ctx);
                     }
                 }
                 _ => {
                     if ui
-                        .add_enabled(ready && !busy, egui::Button::new(RichText::new("Démarrer le moteur").strong()))
+                        .add_enabled(ready && !busy, egui::Button::new(RichText::new(tr("Démarrer le moteur")).strong()))
                         .clicked()
                     {
                         self.settings.save();
@@ -2865,7 +3466,8 @@ impl BraiseApp {
                 }
             }
         });
-        egui::CollapsingHeader::new("Journal du moteur")
+        egui::CollapsingHeader::new(tr("Journal du moteur"))
+            .id_salt("engine_log_header")
             .default_open(false)
             .show(ui, |ui| {
                 ScrollArea::vertical()
@@ -2881,7 +3483,7 @@ impl BraiseApp {
             .num_columns(2)
             .spacing([12.0, 10.0])
             .show(ui, |ui| {
-                ui.label("Serveur (API OpenAI)");
+                ui.label(tr("Serveur (API OpenAI)"));
                 ui.add(TextEdit::singleline(&mut self.settings.base_url).desired_width(340.0));
                 ui.end_row();
 
@@ -2899,12 +3501,12 @@ impl BraiseApp {
                 });
                 ui.end_row();
 
-                ui.label("Modèle");
+                ui.label(tr("Modèle"));
                 ui.horizontal(|ui| {
                     ui.add(TextEdit::singleline(&mut self.settings.model).desired_width(240.0));
                     if !self.models.is_empty() {
                         egui::ComboBox::from_id_salt("models")
-                            .selected_text("Choisir")
+                            .selected_text(tr("Choisir"))
                             .show_ui(ui, |ui| {
                                 for m in &self.models {
                                     ui.selectable_value(&mut self.settings.model, m.clone(), m);
@@ -2914,12 +3516,12 @@ impl BraiseApp {
                 });
                 ui.end_row();
 
-                ui.label("Contexte du modèle (tokens)");
+                ui.label(tr("Contexte du modèle (tokens)"));
                 ui.add(egui::DragValue::new(&mut self.settings.ctx_size).range(2048..=1_048_576).speed(512))
-                    .on_hover_text("Doit correspondre à la longueur de contexte réglée dans LM Studio / Ollama.\nSert à la jauge « Mémoire » et à la compaction automatique.");
+                    .on_hover_text(tr("Doit correspondre à la longueur de contexte réglée dans LM Studio / Ollama.\nSert à la jauge « Mémoire » et à la compaction automatique."));
                 ui.end_row();
 
-                ui.label("Clé API (optionnelle)");
+                ui.label(tr("Clé API (optionnelle)"));
                 ui.add(
                     TextEdit::singleline(&mut self.settings.api_key)
                         .password(true)
@@ -2928,12 +3530,12 @@ impl BraiseApp {
                 ui.end_row();
             });
         ui.horizontal(|ui| {
-            if ui.button("Tester la connexion").clicked() {
+            if ui.button(tr("Tester la connexion")).clicked() {
                 self.test_connection();
             }
             match &self.conn_status {
-                Some(Ok(s)) => ui.label(RichText::new(s).color(OK)),
-                Some(Err(e)) => ui.label(RichText::new(e).color(ERR)),
+                Some(Ok(s)) => ui.label(RichText::new(s).color(pal().ok)),
+                Some(Err(e)) => ui.label(RichText::new(e).color(pal().err)),
                 None => ui.label(""),
             };
         });
@@ -2970,48 +3572,54 @@ impl eframe::App for BraiseApp {
                     self.save_current();
                     self.engine.stop();
                     rag::shutdown();
+                    mcp::shutdown();
                     self.voice = None;
                     update::restart(&exe);
                     std::process::exit(0);
                 }
-                Err(e) => self.install_msg = Some(Err(format!("Mise à jour impossible : {e}"))),
+                Err(e) => self.install_msg = Some(Err(tr("Mise à jour impossible : {e}").replace("{e}", &e))),
             }
         }
 
         egui::Panel::top("top")
-            .frame(egui::Frame::new().fill(BG_DEEP).inner_margin(egui::Margin::symmetric(12, 8)))
+            .frame(egui::Frame::new().fill(pal().bg_deep).inner_margin(egui::Margin::symmetric(12, 8)))
             .show(ui, |ui| self.top_bar(ui));
         if let Some(rel) = self.update_avail.clone() {
             egui::Panel::top("update_banner")
-                .frame(egui::Frame::new().fill(Color32::from_rgb(52, 36, 20)).inner_margin(egui::Margin::symmetric(12, 6)))
+                .frame(egui::Frame::new().fill(pal().card_warm).inner_margin(egui::Margin::symmetric(12, 6)))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(format!("✨ Braise v{} est disponible (tu as la v{}).", rel.version, update::VERSION))
-                                .color(ACCENT)
+                            RichText::new(
+                                tr("✨ Braise v{new} est disponible (tu as la v{cur}).")
+                                    .replace("{new}", &rel.version)
+                                    .replace("{cur}", update::VERSION),
+                            )
+                                .color(pal().accent)
                                 .strong(),
                         );
                         if let Some(job) = &self.update_job {
                             let (d, t, _) = *job.lock().unwrap();
                             ui.spinner();
                             ui.label(format!(
-                                "Téléchargement… {}",
+                                "{} {}",
+                                tr("Téléchargement…"),
                                 if t > 0 { format!("{:.0} %", d as f64 / t as f64 * 100.0) } else { String::new() }
                             ));
                         } else {
-                            if ui.button(RichText::new("Mettre à jour et redémarrer").strong()).clicked() {
+                            if ui.button(RichText::new(tr("Mettre à jour et redémarrer")).strong()).clicked() {
                                 self.start_update(&ctx);
                             }
                             if !rel.page.is_empty() {
-                                ui.hyperlink_to("Nouveautés", &rel.page);
+                                ui.hyperlink_to(tr("Nouveautés"), &rel.page);
                             }
-                            if ui.button("Plus tard").clicked() {
+                            if ui.button(tr("Plus tard")).clicked() {
                                 self.update_avail = None;
                             }
                         }
                     });
                     if let Some(Err(e)) = &self.install_msg {
-                        ui.label(RichText::new(e).color(ERR).small());
+                        ui.label(RichText::new(e).color(pal().err).small());
                     }
                     let _ = &rel.notes;
                 });
@@ -3020,14 +3628,41 @@ impl eframe::App for BraiseApp {
             egui::Panel::left("sidebar")
                 .resizable(true)
                 .default_size(240.0)
-                .frame(egui::Frame::new().fill(Color32::from_rgb(19, 20, 24)).inner_margin(egui::Margin::symmetric(8, 0)))
+                .frame(egui::Frame::new().fill(pal().sidebar).inner_margin(egui::Margin::symmetric(8, 0)))
                 .show(ui, |ui| self.sidebar(ui));
         }
         egui::Panel::bottom("bottom")
-            .frame(egui::Frame::new().fill(BG_DEEP).inner_margin(egui::Margin::symmetric(12, 4)))
+            .frame(egui::Frame::new().fill(pal().bg_deep).inner_margin(egui::Margin::symmetric(12, 4)))
             .show(ui, |ui| self.bottom_bar(ui));
+        if self.tab == Tab::Code && self.settings.show_workspace {
+            let cwd = self.cwd();
+            let running = self.running();
+            let ready = !self.settings.integrated || self.engine.base_url().is_some();
+            let client = ready.then(|| self.client());
+            let verify = self.verify_cmd();
+            let mut action = None;
+            egui::Panel::right("workspace")
+                .resizable(true)
+                .default_size(420.0)
+                .frame(egui::Frame::new().fill(pal().sidebar).inner_margin(egui::Margin::symmetric(10, 0)))
+                .show(ui, |ui| action = self.ws.show(ui, &cwd, running, client, verify));
+            match action {
+                Some(workspace::WsAction::Mention(path)) => {
+                    if !self.input.is_empty() && !self.input.ends_with(' ') {
+                        self.input.push(' ');
+                    }
+                    self.input.push_str(&format!("@{path} "));
+                    self.focus_input = true;
+                }
+                Some(workspace::WsAction::Ask(text)) if !running => {
+                    self.input = text;
+                    self.send(&ctx, false);
+                }
+                _ => {}
+            }
+        }
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::symmetric(16, 0)))
+            .frame(egui::Frame::new().fill(pal().bg).inner_margin(egui::Margin::symmetric(16, 0)))
             .show(ui, |ui| self.transcript(ui));
 
         if self.show_settings {
@@ -3042,9 +3677,9 @@ impl eframe::App for BraiseApp {
             p.text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "Dépose tes fichiers ou images ici",
+                tr("Dépose tes fichiers ou images ici"),
                 FontId::proportional(24.0),
-                ACCENT,
+                pal().accent,
             );
         }
         if self.rag_busy_or_update() {
@@ -3059,52 +3694,61 @@ impl eframe::App for BraiseApp {
         self.save_current();
         self.engine.stop();
         rag::shutdown();
+        mcp::shutdown();
     }
 }
 
 // ----------------------------------------------------------------- rendu
 
-/// Affiche un élément de la conversation. Renvoie un tour à annuler si on clique sur « Annuler ».
-fn render_entry(ui: &mut egui::Ui, e: &Entry, live: bool, running: bool) -> Option<u64> {
+/// Action déclenchée depuis un élément de la conversation.
+enum EntryAction {
+    /// Annuler les modifications de ce tour
+    Undo(u64),
+    /// Lire ce texte à voix haute
+    Speak(String),
+}
+
+/// Affiche un élément de la conversation.
+fn render_entry(ui: &mut egui::Ui, e: &Entry, live: bool, running: bool) -> Option<EntryAction> {
     let mut undo = None;
     match e {
         Entry::Changes { turn, files, undone } => {
             egui::Frame::new()
-                .fill(Color32::from_rgb(28, 32, 30))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(50, 70, 55)))
+                .fill(pal().card)
+                .stroke(Stroke::new(1.0, pal().ok))
                 .corner_radius(6.0)
                 .inner_margin(8.0)
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        let title = format!("✏ {} fichier(s) modifié(s)", files.len());
-                        ui.label(RichText::new(title).color(if *undone { WEAK } else { OK }).strong());
+                        let title = tr("✏ {n} fichier(s) modifié(s)").replace("{n}", &files.len().to_string());
+                        ui.label(RichText::new(title).color(if *undone { pal().weak } else { pal().ok }).strong());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if *undone {
-                                ui.label(RichText::new("annulé").color(WEAK).italics());
+                                ui.label(RichText::new(tr("annulé")).color(pal().weak).italics());
                             } else if ui
-                                .add_enabled(!running, egui::Button::new("↶ Annuler ces modifications"))
-                                .on_hover_text("Remet ces fichiers exactement dans leur état d'avant cette réponse.\n(Les effets des commandes lancées ne sont pas annulés.)")
+                                .add_enabled(!running, egui::Button::new(tr("↶ Annuler ces modifications")))
+                                .on_hover_text(tr("Remet ces fichiers exactement dans leur état d'avant cette réponse.\n(Les effets des commandes lancées ne sont pas annulés.)"))
                                 .clicked()
                             {
-                                undo = Some(*turn);
+                                undo = Some(EntryAction::Undo(*turn));
                             }
                         });
                     });
                     for f in files {
-                        ui.label(RichText::new(f).monospace().small().color(WEAK));
+                        ui.label(RichText::new(f).monospace().small().color(pal().weak));
                     }
                 });
         }
         Entry::User(t) => {
             egui::Frame::new()
-                .fill(USER_BG)
+                .fill(pal().user_bg)
                 .corner_radius(8.0)
                 .inner_margin(10.0)
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal_top(|ui| {
-                        ui.label(RichText::new(">").color(ACCENT).strong().monospace());
+                        ui.label(RichText::new(">").color(pal().accent).strong().monospace());
                         ui.add(egui::Label::new(t.as_str()).wrap());
                     });
                 });
@@ -3116,25 +3760,38 @@ fn render_entry(ui: &mut egui::Ui, e: &Entry, live: bool, running: bool) -> Opti
                 return None;
             }
             if !reasoning.trim().is_empty() {
-                egui::CollapsingHeader::new(RichText::new("Réflexion").color(WEAK).italics())
+                egui::CollapsingHeader::new(RichText::new(tr("Réflexion")).color(pal().weak).italics())
                     .id_salt(reasoning.as_ptr() as usize)
                     .default_open(false)
                     .show(ui, |ui| {
-                        ui.label(RichText::new(reasoning.trim()).color(WEAK).italics());
+                        ui.label(RichText::new(reasoning.trim()).color(pal().weak).italics());
                     });
             }
             if !body.trim().is_empty() {
                 ui.horizontal_top(|ui| {
-                    ui.label(RichText::new("●").color(if live { RUN } else { ACCENT }));
-                    ui.vertical(|ui| markdown(ui, body.trim()));
+                    ui.label(RichText::new("●").color(if live { pal().run } else { pal().accent }));
+                    ui.vertical(|ui| {
+                        markdown(ui, body.trim());
+                        if !live {
+                            let speaking = voice::is_speaking();
+                            let (icon, tip) = if speaking { ("⏹", tr("Arrêter la lecture")) } else { ("🔊", tr("Lire à voix haute")) };
+                            if ui
+                                .add(egui::Button::new(RichText::new(icon).small().color(pal().weak)).frame(false))
+                                .on_hover_text(tip)
+                                .clicked()
+                            {
+                                undo = Some(EntryAction::Speak(if speaking { String::new() } else { body.trim().to_string() }));
+                            }
+                        }
+                    });
                 });
             }
         }
         Entry::Tool { id, name, args, output, is_error } => {
             let color = match (output, is_error) {
-                (None, _) => RUN,
-                (Some(_), true) => ERR,
-                (Some(_), false) => OK,
+                (None, _) => pal().run,
+                (Some(_), true) => pal().err,
+                (Some(_), false) => pal().ok,
             };
             ui.horizontal(|ui| {
                 ui.label(RichText::new("●").color(color));
@@ -3147,16 +3804,16 @@ fn render_entry(ui: &mut egui::Ui, e: &Entry, live: bool, running: bool) -> Opti
                 if let Some(out) = output {
                     let first = out.lines().next().unwrap_or("").to_string();
                     let n = out.lines().count();
-                    let head = if n > 1 { format!("{first}  (+{} lignes)", n - 1) } else { first };
+                    let head = if n > 1 { format!("{first}  {}", tr("(+{n} lignes)").replace("{n}", &(n - 1).to_string())) } else { first };
                     egui::CollapsingHeader::new(
-                        RichText::new(head).color(if *is_error { ERR } else { WEAK }).monospace().small(),
+                        RichText::new(head).color(if *is_error { pal().err } else { pal().weak }).monospace().small(),
                     )
                     .id_salt(("tool", id.as_str()))
                     .default_open(false)
                     .show(ui, |ui| {
-                        ui.label(RichText::new("Arguments").color(WEAK).small());
+                        ui.label(RichText::new("Arguments").color(pal().weak).small());
                         code_block(ui, &serde_json::to_string_pretty(args).unwrap_or_default());
-                        ui.label(RichText::new("Résultat").color(WEAK).small());
+                        ui.label(RichText::new(tr("Résultat")).color(pal().weak).small());
                         ScrollArea::vertical()
                             .id_salt(("tool_out", id.as_str()))
                             .max_height(320.0)
@@ -3167,12 +3824,12 @@ fn render_entry(ui: &mut egui::Ui, e: &Entry, live: bool, running: bool) -> Opti
         }
         Entry::Error(t) => {
             ui.horizontal_top(|ui| {
-                ui.label(RichText::new("✖").color(ERR));
-                ui.add(egui::Label::new(RichText::new(t).color(ERR)).wrap());
+                ui.label(RichText::new("✖").color(pal().err));
+                ui.add(egui::Label::new(RichText::new(t).color(pal().err)).wrap());
             });
         }
         Entry::Info(t) => {
-            ui.add(egui::Label::new(RichText::new(t).color(WEAK).italics()).wrap());
+            ui.add(egui::Label::new(RichText::new(t).color(pal().weak).italics()).wrap());
         }
     }
     undo
@@ -3195,13 +3852,13 @@ fn permission_preview(ui: &mut egui::Ui, name: &str, args: &Value) {
     let s = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
     match name {
         "edit_file" => {
-            egui::Frame::new().fill(BG_DEEP).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
+            egui::Frame::new().fill(pal().bg_deep).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 for l in s("old_string").lines() {
-                    ui.label(RichText::new(format!("- {l}")).monospace().color(Color32::from_rgb(240, 120, 120)));
+                    ui.label(RichText::new(format!("- {l}")).monospace().color(pal().err));
                 }
                 for l in s("new_string").lines() {
-                    ui.label(RichText::new(format!("+ {l}")).monospace().color(Color32::from_rgb(120, 220, 140)));
+                    ui.label(RichText::new(format!("+ {l}")).monospace().color(pal().ok));
                 }
             });
         }
@@ -3210,7 +3867,7 @@ fn permission_preview(ui: &mut egui::Ui, name: &str, args: &Value) {
             let n = c.lines().count();
             let mut preview: String = c.lines().take(80).collect::<Vec<_>>().join("\n");
             if n > 80 {
-                preview.push_str(&format!("\n… ({n} lignes au total)"));
+                preview.push_str(&tr("\n… ({n} lignes au total)").replace("{n}", &n.to_string()));
             }
             code_block(ui, &preview);
         }
@@ -3221,7 +3878,7 @@ fn permission_preview(ui: &mut egui::Ui, name: &str, args: &Value) {
 
 fn code_block(ui: &mut egui::Ui, code: &str) {
     egui::Frame::new()
-        .fill(BG_DEEP)
+        .fill(pal().bg_deep)
         .corner_radius(6.0)
         .inner_margin(8.0)
         .show(ui, |ui| {
@@ -3230,7 +3887,7 @@ fn code_block(ui: &mut egui::Ui, code: &str) {
         })
         .response
         .context_menu(|ui| {
-            if ui.button("Copier").clicked() {
+            if ui.button(tr("Copier")).clicked() {
                 ui.ctx().copy_text(code.to_string());
                 ui.close();
             }
@@ -3269,7 +3926,7 @@ fn markdown(ui: &mut egui::Ui, text: &str) {
         if tl.starts_with('#') {
             let h = tl.trim_start_matches('#').trim();
             flush(ui, &mut para);
-            ui.label(RichText::new(h).strong().size(16.5).color(Color32::WHITE));
+            ui.label(RichText::new(h).strong().size(16.5).color(theme::strong()));
             continue;
         }
         para.push_str(line);
@@ -3283,12 +3940,12 @@ fn markdown(ui: &mut egui::Ui, text: &str) {
 
 fn inline(text: &str) -> LayoutJob {
     let mut job = LayoutJob::default();
-    let normal = TextFormat { font_id: FontId::proportional(14.5), color: TEXT, ..Default::default() };
-    let bold = TextFormat { color: Color32::WHITE, ..normal.clone() };
+    let normal = TextFormat { font_id: FontId::proportional(14.5), color: pal().text, ..Default::default() };
+    let bold = TextFormat { color: theme::strong(), ..normal.clone() };
     let code = TextFormat {
         font_id: FontId::monospace(13.5),
-        color: Color32::from_rgb(255, 190, 130),
-        background: BG_DEEP,
+        color: pal().code,
+        background: pal().bg_deep,
         ..Default::default()
     };
     let (mut is_bold, mut is_code) = (false, false);

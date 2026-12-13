@@ -2,16 +2,22 @@
 
 mod agent;
 mod app;
+mod diag;
 mod engine;
+mod git;
+mod i18n;
 mod icon;
 mod llm;
+mod mcp;
 mod rag;
 mod settings;
 mod store;
+mod theme;
 mod tools;
 mod update;
 mod voice;
 mod web;
+mod workspace;
 
 use eframe::egui;
 

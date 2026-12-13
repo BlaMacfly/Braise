@@ -1,6 +1,7 @@
 //! Moteur intégré : Braise télécharge llama.cpp (build Vulkan, marche sur AMD/NVIDIA/Intel)
 //! et un modèle GGUF, puis lance `llama-server` en arrière-plan. Plus besoin de LM Studio.
 
+use crate::i18n::tr;
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::fs;
@@ -206,9 +207,11 @@ impl Engine {
         std::thread::spawn(move || {
             let url = format!("https://huggingface.co/api/models/{repo}/tree/main?recursive=true");
             let res: Result<Vec<RemoteFile>, String> = (|| {
-                let resp = http().get(&url).send().map_err(|e| format!("Hugging Face injoignable : {e}"))?;
+                let resp = http().get(&url).send().map_err(|e| tr("Hugging Face injoignable : {e}").replace("{e}", &e.to_string()))?;
                 if !resp.status().is_success() {
-                    return Err(format!("Dépôt « {repo} » introuvable ({})", resp.status()));
+                    return Err(tr("Dépôt « {repo} » introuvable ({status})")
+                        .replace("{repo}", &repo)
+                        .replace("{status}", &resp.status().to_string()));
                 }
                 let v: Value = resp.json().map_err(|e| e.to_string())?;
                 let mut files: Vec<RemoteFile> = v
@@ -250,7 +253,7 @@ impl Engine {
         let shared = self.shared.clone();
         let cancel = self.cancel.clone();
         let ctx = ctx.clone();
-        Self::set(&shared, busy("Recherche de la dernière version de llama.cpp", 0, 0), &ctx);
+        Self::set(&shared, busy(tr("Recherche de la dernière version de llama.cpp"), 0, 0), &ctx);
         std::thread::spawn(move || {
             let res = (|| -> Result<String, String> {
                 let suffix = if cfg!(windows) { "bin-win-vulkan-x64.zip" } else { "bin-ubuntu-vulkan-x64.tar.gz" };
@@ -258,7 +261,7 @@ impl Engine {
                     .get("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=15")
                     .send()
                     .and_then(|r| r.error_for_status())
-                    .map_err(|e| format!("GitHub injoignable : {e}"))?
+                    .map_err(|e| tr("GitHub injoignable : {e}").replace("{e}", &e.to_string()))?
                     .json()
                     .map_err(|e| e.to_string())?;
                 let (tag, url, size) = releases
@@ -275,24 +278,24 @@ impl Engine {
                             a["size"].as_u64().unwrap_or(0),
                         ))
                     })
-                    .ok_or("Aucune version Vulkan de llama.cpp trouvée sur GitHub")?;
+                    .ok_or(tr("Aucune version Vulkan de llama.cpp trouvée sur GitHub"))?;
 
                 let tmp = data_dir().join("download");
                 fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
                 let ext = if url.ends_with(".tar.gz") { "tar.gz" } else { "zip" };
                 let zip_path = tmp.join(format!("llama-{tag}.{ext}"));
-                let what = format!("Téléchargement de llama.cpp {tag}");
+                let what = tr("Téléchargement de llama.cpp {tag}").replace("{tag}", &tag);
                 download(&url, &zip_path, &cancel, &mut |d, t| {
                     Self::set(&shared, busy(&what, d, t.max(size)), &ctx)
                 })?;
 
-                Self::set(&shared, busy("Décompression de llama.cpp", 0, 0), &ctx);
+                Self::set(&shared, busy(tr("Décompression de llama.cpp"), 0, 0), &ctx);
                 let dir = llama_dir();
                 extract_zip(&zip_path, &dir)?;
                 fs::write(dir.join("version.txt"), &tag).map_err(|e| e.to_string())?;
                 let _ = fs::remove_file(&zip_path);
                 if server_exe().is_none() {
-                    return Err("llama-server introuvable dans l'archive téléchargée".into());
+                    return Err(tr("llama-server introuvable dans l'archive téléchargée").into());
                 }
                 Ok(tag)
             })();
@@ -323,7 +326,7 @@ impl Engine {
                 let dest = dir.join(Path::new(&file).file_name().unwrap_or_default());
                 fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
                 let url = format!("https://huggingface.co/{repo}/resolve/main/{file}?download=true");
-                let what = format!("Téléchargement de {}", dest.file_name().unwrap_or_default().to_string_lossy());
+                let what = tr("Téléchargement de {name}").replace("{name}", &dest.file_name().unwrap_or_default().to_string_lossy());
                 download(&url, &dest, &cancel, &mut |d, t| Self::set(&shared, busy(&what, d, t), &ctx))?;
                 Ok(dest)
             })();
@@ -354,12 +357,12 @@ impl Engine {
         }
         self.stop();
         let Some(exe) = server_exe() else {
-            return Self::set(&self.shared, State::Error("llama.cpp n'est pas installé".into()), ctx);
+            return Self::set(&self.shared, State::Error(tr("llama.cpp n'est pas installé").into()), ctx);
         };
         if !model.is_file() {
             return Self::set(
                 &self.shared,
-                State::Error(format!("Modèle introuvable : {}", model.display())),
+                State::Error(tr("Modèle introuvable : {path}").replace("{path}", &model.display().to_string())),
                 ctx,
             );
         }
@@ -415,7 +418,11 @@ impl Engine {
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
-                return Self::set(&self.shared, State::Error(format!("Lancement de llama-server impossible : {e}")), ctx);
+                return Self::set(
+                    &self.shared,
+                    State::Error(tr("Lancement de llama-server impossible : {e}").replace("{e}", &e.to_string())),
+                    ctx,
+                );
             }
         };
         Self::log(&self.shared, format!("--- Démarrage : {} (port {port}, contexte {ctx_size})", model.display()));
@@ -459,7 +466,7 @@ impl Engine {
                     let tail: Vec<String> = shared.lock().unwrap().log.iter().rev().take(6).rev().cloned().collect();
                     Self::set(
                         &shared,
-                        State::Error(format!("llama-server s'est arrêté ({code}).\n{}", tail.join("\n"))),
+                        State::Error(format!("{}\n{}", tr("llama-server s'est arrêté ({code}).").replace("{code}", &code), tail.join("\n"))),
                         &ctx,
                     );
                     return;
@@ -472,7 +479,7 @@ impl Engine {
                     }
                 }
                 if start.elapsed() > Duration::from_secs(600) {
-                    Self::set(&shared, State::Error("Le modèle met trop de temps à charger".into()), &ctx);
+                    Self::set(&shared, State::Error(tr("Le modèle met trop de temps à charger").into()), &ctx);
                     return;
                 }
             }
@@ -488,7 +495,7 @@ impl Engine {
         if dead && matches!(self.state(), State::Running { .. }) {
             self.child.lock().unwrap().take();
             Self::log(&self.shared, "--- Le moteur s'est arrêté de façon inattendue".into());
-            self.shared.lock().unwrap().state = State::Error("Le moteur s'est arrêté de façon inattendue.".into());
+            self.shared.lock().unwrap().state = State::Error(tr("Le moteur s'est arrêté de façon inattendue.").into());
             return false;
         }
         !dead
@@ -544,11 +551,11 @@ pub fn download(
     if existing > 0 {
         req = req.header(reqwest::header::RANGE, format!("bytes={existing}-"));
     }
-    let mut resp = req.send().map_err(|e| format!("Téléchargement impossible : {e}"))?;
+    let mut resp = req.send().map_err(|e| tr("Téléchargement impossible : {e}").replace("{e}", &e.to_string()))?;
     let status = resp.status();
     let append = status.as_u16() == 206;
     if !status.is_success() {
-        return Err(format!("Téléchargement refusé ({status}) : {url}"));
+        return Err(tr("Téléchargement refusé ({status}) : {url}").replace("{status}", &status.to_string()).replace("{url}", url));
     }
     let mut done = if append { existing } else { 0 };
     let total = done + resp.content_length().unwrap_or(0);
@@ -558,18 +565,18 @@ pub fn download(
         .append(append)
         .truncate(!append)
         .open(&part)
-        .map_err(|e| format!("Écriture impossible : {e}"))?;
+        .map_err(|e| tr("Écriture impossible : {e}").replace("{e}", &e.to_string()))?;
     let mut buf = vec![0u8; 1 << 20];
     let mut last = Instant::now();
     loop {
         if cancel.load(Ordering::Relaxed) {
-            return Err("Téléchargement annulé (il reprendra où il s'est arrêté).".into());
+            return Err(tr("Téléchargement annulé (il reprendra où il s'est arrêté).").into());
         }
-        let n = resp.read(&mut buf).map_err(|e| format!("Connexion coupée : {e} (relance pour reprendre)"))?;
+        let n = resp.read(&mut buf).map_err(|e| tr("Connexion coupée : {e} (relance pour reprendre)").replace("{e}", &e.to_string()))?;
         if n == 0 {
             break;
         }
-        f.write_all(&buf[..n]).map_err(|e| format!("Écriture impossible : {e}"))?;
+        f.write_all(&buf[..n]).map_err(|e| tr("Écriture impossible : {e}").replace("{e}", &e.to_string()))?;
         done += n as u64;
         if last.elapsed() > Duration::from_millis(150) {
             progress(done, total);
@@ -578,15 +585,15 @@ pub fn download(
     }
     drop(f);
     if total > 0 && done < total {
-        return Err("Téléchargement incomplet, relance pour reprendre.".into());
+        return Err(tr("Téléchargement incomplet, relance pour reprendre.").into());
     }
-    fs::rename(&part, dest).map_err(|e| format!("Renommage impossible : {e}"))?;
+    fs::rename(&part, dest).map_err(|e| tr("Renommage impossible : {e}").replace("{e}", &e.to_string()))?;
     Ok(())
 }
 
 pub fn fmt_size(b: u64) -> String {
     let gb = b as f64 / 1e9;
-    if gb >= 1.0 { format!("{gb:.1} Go") } else { format!("{:.0} Mo", b as f64 / 1e6) }
+    if gb >= 1.0 { format!("{gb:.1} {}", tr("Go")) } else { format!("{:.0} {}", b as f64 / 1e6, tr("Mo")) }
 }
 
 /// Décompresse une archive .zip (Windows) ou .tar.gz (Linux) dans `dir` (vidé avant).
@@ -598,10 +605,10 @@ pub fn extract_zip(zip_path: &Path, dir: &Path) -> Result<(), String> {
     if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
         let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(f));
         archive.set_preserve_permissions(true); // garder les binaires exécutables
-        return archive.unpack(dir).map_err(|e| format!("Décompression impossible : {e}"));
+        return archive.unpack(dir).map_err(|e| tr("Décompression impossible : {e}").replace("{e}", &e.to_string()));
     }
-    let mut archive = zip::ZipArchive::new(f).map_err(|e| format!("Archive invalide : {e}"))?;
-    archive.extract(dir).map_err(|e| format!("Décompression impossible : {e}"))
+    let mut archive = zip::ZipArchive::new(f).map_err(|e| tr("Archive invalide : {e}").replace("{e}", &e.to_string()))?;
+    archive.extract(dir).map_err(|e| tr("Décompression impossible : {e}").replace("{e}", &e.to_string()))
 }
 
 /// Sous Linux, les bibliothèques (.so) livrées avec un binaire sont rangées à côté de lui.

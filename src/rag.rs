@@ -3,6 +3,7 @@
 //! sont indexés (vecteurs) et on cherche par similarité de sens.
 
 use crate::engine::{data_dir, download, server_exe};
+use crate::i18n::tr;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -125,10 +126,10 @@ fn ensure_server(key: &str, gpu: bool) -> Result<u16, String> {
         let _ = child.kill();
         *guard = None;
     }
-    let exe = server_exe().ok_or("llama.cpp n'est pas installé (Moteur & réglages → Installer)")?;
+    let exe = server_exe().ok_or(tr("llama.cpp n'est pas installé (Moteur & réglages → Installer)"))?;
     let path = model_path(m);
     if !path.is_file() {
-        return Err("Le modèle de recherche sémantique n'est pas installé (Moteur & réglages).".into());
+        return Err(tr("Le modèle de recherche sémantique n'est pas installé (Moteur & réglages).").into());
     }
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .and_then(|l| l.local_addr())
@@ -146,7 +147,7 @@ fn ensure_server(key: &str, gpu: bool) -> Result<u16, String> {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     no_window(&mut cmd);
-    let child = cmd.spawn().map_err(|e| format!("Lancement du serveur d'embeddings impossible : {e}"))?;
+    let child = cmd.spawn().map_err(|e| tr("Lancement du serveur d'embeddings impossible : {e}").replace("{e}", &e.to_string()))?;
     *guard = Some((child, port, key.to_string()));
     drop(guard);
 
@@ -167,10 +168,10 @@ fn ensure_server(key: &str, gpu: bool) -> Result<u16, String> {
             .unwrap_or(true);
         if dead {
             *SERVER.lock().unwrap() = None;
-            return Err("Le serveur d'embeddings s'est arrêté au démarrage.".into());
+            return Err(tr("Le serveur d'embeddings s'est arrêté au démarrage.").into());
         }
         if t0.elapsed() > Duration::from_secs(120) {
-            return Err("Le serveur d'embeddings met trop de temps à démarrer.".into());
+            return Err(tr("Le serveur d'embeddings met trop de temps à démarrer.").into());
         }
     }
 }
@@ -342,7 +343,7 @@ pub fn update_index(root: &Path, key: &str, gpu: bool) -> Result<String, String>
     set_status(|s| {
         s.busy = true;
         s.error = None;
-        s.what = "Démarrage du modèle de recherche".into();
+        s.what = tr("Démarrage du modèle de recherche").into();
         s.done = 0;
         s.total = 0;
     });
@@ -389,12 +390,12 @@ pub fn update_index(root: &Path, key: &str, gpu: bool) -> Result<String, String>
 
         let total = todo.len();
         set_status(|s| {
-            s.what = format!("Indexation de {} fichier(s)", files.len());
+            s.what = tr("Indexation de {n} fichier(s)").replace("{n}", &files.len().to_string());
             s.total = total;
         });
         for batch in todo.chunks(BATCH) {
             if CANCEL.load(Ordering::Relaxed) {
-                return Err("Indexation annulée.".to_string());
+                return Err(tr("Indexation annulée.").to_string());
             }
             let texts: Vec<String> =
                 batch.iter().map(|(p, _, _, b)| format!("{}File: {p}\n{b}", m.doc_prefix)).collect();
@@ -414,10 +415,11 @@ pub fn update_index(root: &Path, key: &str, gpu: bool) -> Result<String, String>
         let n_files = meta.files.len();
         let n_chunks = meta.chunks.len();
         save_index(root, key, &Index { meta, vectors })?;
-        Ok(format!(
-            "{n_chunks} morceaux dans {n_files} fichiers ({} nouveaux, {reused} réutilisés)",
-            total
-        ))
+        Ok(tr("{chunks} morceaux dans {files} fichiers ({new} nouveaux, {reused} réutilisés)")
+            .replace("{chunks}", &n_chunks.to_string())
+            .replace("{files}", &n_files.to_string())
+            .replace("{new}", &total.to_string())
+            .replace("{reused}", &reused.to_string()))
     })();
     set_status(|s| {
         s.busy = false;
@@ -492,7 +494,7 @@ pub fn install_model(key: &str, ctx: &eframe::egui::Context) {
     set_status(|s| {
         s.busy = true;
         s.error = None;
-        s.what = "Téléchargement du modèle de recherche sémantique".into();
+        s.what = tr("Téléchargement du modèle de recherche sémantique").into();
         s.done = 0;
         s.total = 0;
     });
@@ -516,7 +518,7 @@ pub fn install_model(key: &str, ctx: &eframe::egui::Context) {
             if let Err(e) = res {
                 s.error = Some(e);
             } else {
-                s.summary = "Modèle installé. Clique sur « Indexer le projet ».".into();
+                s.summary = tr("Modèle installé. Clique sur « Indexer le projet ».").into();
             }
         });
         ctx.request_repaint();
