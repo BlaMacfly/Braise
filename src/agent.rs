@@ -80,7 +80,8 @@ pub struct AgentJob {
     pub review: bool,
     /// Mode autonome : travaille sans s'arrêter (pas de limite d'étapes, actions validées
     /// automatiquement sauf les dangereuses, reprise après erreur, relance si tâches restantes)
-    pub autonomous: bool,
+    /// Partagé avec l'interface : on peut l'activer ou le couper pendant que la tâche tourne.
+    pub autonomous: Arc<AtomicBool>,
     /// Cadrage : le modèle peut poser toutes ses questions une seule fois, au tout début (ask_user)
     pub ask_first: bool,
 }
@@ -663,6 +664,29 @@ fn step_prompt(goal: &str, steps: &[PlanStep], i: usize) -> String {
 
 // ------------------------------------------------------------------ exécution
 
+/// Mode autonome actif en ce moment ?
+fn auto(job: &AgentJob) -> bool {
+    job.autonomous.load(Ordering::Relaxed)
+}
+
+/// Ajoute ou retire les consignes du mode autonome selon l'état actuel du bouton
+/// (il peut être activé ou coupé pendant que la tâche tourne).
+fn sync_autonomous_rules(job: &mut AgentJob) {
+    let on = auto(job);
+    if let Some(ChatMessage::System(s)) = job.history.first_mut() {
+        let has = s.contains(AUTONOMOUS_RULES);
+        if on && !has {
+            // avant un éventuel résumé de compaction, pour qu'il reste à la fin
+            match s.find(SUMMARY_MARKER) {
+                Some(i) => s.insert_str(i, AUTONOMOUS_RULES),
+                None => s.push_str(AUTONOMOUS_RULES),
+            }
+        } else if !on && has {
+            *s = s.replacen(AUTONOMOUS_RULES, "", 1);
+        }
+    }
+}
+
 fn run(mut job: AgentJob, emit: &dyn Fn(AgentEvent)) {
     if job.compact_only {
         if !compact(&mut job, None, emit, true, 0, 0) {
@@ -672,10 +696,11 @@ fn run(mut job: AgentJob, emit: &dyn Fn(AgentEvent)) {
         return;
     }
     // Mode autonome : consignes ajoutées le temps du travail, puis retirées
+    let auto_now = auto(&job);
     let original_sys = match job.history.first_mut() {
-        Some(ChatMessage::System(s)) if job.autonomous || job.ask_first => {
+        Some(ChatMessage::System(s)) => {
             let o = s.clone();
-            if job.autonomous {
+            if auto_now {
                 s.push_str(AUTONOMOUS_RULES);
             }
             if job.ask_first {
@@ -803,7 +828,7 @@ fn run_plan(job: &mut AgentJob, goal: String, mut steps: Vec<PlanStep>, emit: &d
         emit(AgentEvent::StepDone { index: i, status, summary: steps[i].summary.clone() });
         emit(AgentEvent::PlanReady(steps.clone()));
         // Mode autonome : une étape définitivement ratée n'arrête pas le plan (sauf arrêt demandé)
-        let continue_anyway = job.autonomous && status == StepStatus::Failed;
+        let continue_anyway = auto(job) && status == StepStatus::Failed;
         if status != StepStatus::Done && !continue_anyway {
             break;
         }
@@ -882,12 +907,14 @@ fn agent_loop(job: &mut AgentJob, defs: &Value, emit: &dyn Fn(AgentEvent), sub_s
     let mut todos: Vec<TodoItem> = Vec::new();
     // cadrage : une seule série de questions, avant toute modification
     let mut asked = false;
-    let max_steps = if job.autonomous { job.max_steps.max(2_000) } else { job.max_steps };
+    // en mode autonome (même activé en cours de route) : pas de vraie limite d'étapes
+    let hard_limit = job.max_steps.max(2_000);
 
-    for step in 0..max_steps {
+    for step in 0..hard_limit {
         if stopped(job) {
             break;
         }
+        sync_autonomous_rules(job);
         // Taille actuelle = dernière mesure du serveur + ce qui a été ajouté depuis (estimé)
         let hint = last_real.map(|(n, t)| t + est(&job.history[n.min(job.history.len())..]));
         if compact(job, hint, emit, false, 0, overhead) {
@@ -935,7 +962,7 @@ fn agent_loop(job: &mut AgentJob, defs: &Value, emit: &dyn Fn(AgentEvent), sub_s
                 }
                 // Serveur momentanément indisponible : on attend et on réessaie
                 const WAITS: [u64; 8] = [5, 10, 20, 30, 60, 60, 60, 60];
-                let max_retries = if job.autonomous { WAITS.len() } else { 2 };
+                let max_retries = if auto(job) { WAITS.len() } else { 2 };
                 if !ctx_err && is_transient(&e) && transient_retries < max_retries {
                     let wait = WAITS[transient_retries];
                     transient_retries += 1;
@@ -995,7 +1022,7 @@ fn agent_loop(job: &mut AgentJob, defs: &Value, emit: &dyn Fn(AgentEvent), sub_s
                 }
             }
             // Mode autonome : s'il reste des tâches dans sa liste, le modèle repart
-            if job.autonomous && nudges < 6 {
+            if auto(job) && nudges < 6 {
                 let pending: Vec<String> =
                     todos.iter().filter(|t| t.status != "done").map(|t| format!("- {}", t.text)).collect();
                 if !pending.is_empty() {
@@ -1121,7 +1148,7 @@ fn agent_loop(job: &mut AgentJob, defs: &Value, emit: &dyn Fn(AgentEvent), sub_s
                 // Validation automatique (mode autonome ou « Tout accepter ») : garde-fous
                 Ok(args)
                     if tools::needs_approval(&call.name)
-                        && (job.autonomous || job.auto_approve.load(Ordering::Relaxed))
+                        && (auto(job) || job.auto_approve.load(Ordering::Relaxed))
                         && tools::risky(&call.name, &args, &job.cwd).is_some() =>
                 {
                     let why = tools::risky(&call.name, &args, &job.cwd).unwrap_or_default();
@@ -1135,7 +1162,7 @@ fn agent_loop(job: &mut AgentJob, defs: &Value, emit: &dyn Fn(AgentEvent), sub_s
                 }
                 Ok(args) => {
                     let allowed = if tools::needs_approval(&call.name)
-                        && !job.autonomous
+                        && !auto(job)
                         && !job.auto_approve.load(Ordering::Relaxed)
                     {
                         let (rtx, rrx) = mpsc::channel();
@@ -1178,10 +1205,12 @@ fn agent_loop(job: &mut AgentJob, defs: &Value, emit: &dyn Fn(AgentEvent), sub_s
             return out;
         }
 
-        if step + 1 == max_steps {
+        let limit = if auto(job) { hard_limit } else { job.max_steps };
+        if step + 1 >= limit {
             emit(AgentEvent::Error(
-                tr("Limite de {n} étapes atteinte. Envoie « continue » pour poursuivre.").replace("{n}", &job.max_steps.to_string()),
+                tr("Limite de {n} étapes atteinte. Envoie « continue » pour poursuivre.").replace("{n}", &limit.to_string()),
             ));
+            break;
         }
     }
     out
@@ -1256,7 +1285,7 @@ mod tests {
             verify: None,
             format: None,
             review: false,
-            autonomous: false,
+            autonomous: Arc::new(AtomicBool::new(false)),
             ask_first: false,
         };
         let events = std::sync::Mutex::new(Vec::new());
@@ -1341,7 +1370,7 @@ mod tests {
             verify: None,
             format: None,
             review: false,
-            autonomous: false,
+            autonomous: Arc::new(AtomicBool::new(false)),
             ask_first: false,
         }
     }
@@ -1587,7 +1616,7 @@ mod tests {
         let mut job = job_with(&url, vec![ChatMessage::System("s".into()), ChatMessage::User("fais un outil".into())], 32768);
         job.cwd = dir.clone();
         job.tools = true;
-        job.autonomous = true;
+        job.autonomous.store(true, Ordering::Relaxed);
         job.ask_first = true;
         job.turn = 5_550_001; // numéro de tour propre à ce test (registre des modifications partagé)
         let events = std::sync::Mutex::new(Vec::new());
@@ -1621,12 +1650,41 @@ mod tests {
         let mut job = job_with(&url, vec![ChatMessage::System("s".into()), ChatMessage::User("go".into())], 32768);
         job.cwd = dir.clone();
         job.tools = true;
-        job.autonomous = true;
+        job.autonomous.store(true, Ordering::Relaxed);
         let events = std::sync::Mutex::new(Vec::new());
         run(job, &|e| events.lock().unwrap().push(e));
         let bodies = server.join().unwrap();
         assert_eq!(bodies.len(), 4, "relancé une fois, puis s'arrête quand tout est fait");
         assert!(bodies[2].contains("Mode autonome") && bodies[2].contains("écrire les tests"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn autonomous_can_be_switched_on_during_a_task() {
+        let (url, server) = scripted_server(vec![
+            vec![call("w1", "write_file", json!({"path": "a.txt", "content": "un"}))],
+            vec![call("w2", "write_file", json!({"path": "b.txt", "content": "deux"}))],
+            vec![text("Fini.")],
+        ]);
+        let dir = tmp_project("live_auto");
+        let mut job = job_with(&url, vec![ChatMessage::System("s".into()), ChatMessage::User("go".into())], 32768);
+        job.cwd = dir.clone();
+        job.tools = true;
+        let flag = job.autonomous.clone();
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        run(job, &|e| {
+            if let AgentEvent::Permission { reply, .. } = &e {
+                // l'utilisateur active le mode autonome pendant que la tâche attend son accord
+                asked.fetch_add(1, Ordering::Relaxed);
+                flag.store(true, Ordering::Relaxed);
+                let _ = reply.send(Decision::Allow);
+            }
+        });
+        let bodies = server.join().unwrap();
+        assert_eq!(asked.load(Ordering::Relaxed), 1, "plus aucune demande une fois le mode activé");
+        assert!(dir.join("a.txt").exists() && dir.join("b.txt").exists());
+        assert!(!bodies[0].contains("AUTONOMOUS MODE"));
+        assert!(bodies[1].contains("AUTONOMOUS MODE"), "les consignes du mode autonome sont ajoutées en cours de route");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1655,8 +1713,8 @@ mod tests {
                 }
             }
         });
-        let mut job = job_with(&url, vec![ChatMessage::System("s".into()), ChatMessage::User("go".into())], 32768);
-        job.autonomous = true;
+        let job = job_with(&url, vec![ChatMessage::System("s".into()), ChatMessage::User("go".into())], 32768);
+        job.autonomous.store(true, Ordering::Relaxed);
         let events = std::sync::Mutex::new(Vec::new());
         run(job, &|e| events.lock().unwrap().push(e));
         h.join().unwrap();
@@ -1730,7 +1788,7 @@ mod tests {
         });
         // contexte « inconnu » : pas de compaction préventive, l'erreur du serveur arrive d'abord (comme dans le bug)
         let mut job = job_with(&url, history, 0);
-        job.autonomous = true;
+        job.autonomous.store(true, Ordering::Relaxed);
         job.tools = true;
         let events = std::sync::Mutex::new(Vec::new());
         run(job, &|e| events.lock().unwrap().push(e));

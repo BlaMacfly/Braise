@@ -368,6 +368,10 @@ pub struct BraiseApp {
     file_index: (String, Option<std::time::Instant>, Vec<String>),
     /// Mode autonome (onglet Codage) : travaille sans s'arrêter
     autonomous: bool,
+    /// État « autonome » partagé avec la tâche en cours (modifiable pendant qu'elle tourne)
+    autonomous_live: Option<Arc<AtomicBool>>,
+    /// La tâche en cours est une phase de plan (mode Plan)
+    planning_running: bool,
     /// Messages tapés pendant que Braise travaille, envoyés ensuite
     queue: Vec<String>,
     /// Mode autonome + Plan : exécuter le plan dès qu'il est prêt
@@ -468,6 +472,8 @@ impl BraiseApp {
             plan_mode: false,
             file_index: (String::new(), None, Vec::new()),
             autonomous: false,
+            autonomous_live: None,
+            planning_running: false,
             queue: Vec::new(),
             auto_execute_plan: false,
             last_engine_restart: None,
@@ -817,10 +823,50 @@ impl BraiseApp {
             verify: self.verify_cmd(),
             format: self.format_cmd(),
             review: self.settings.review_enabled,
-            autonomous: self.autonomous,
+            autonomous: {
+                let f = Arc::new(AtomicBool::new(self.autonomous));
+                self.autonomous_live = Some(f.clone());
+                self.planning_running = false;
+                f
+            },
             ask_first: false,
         };
         self.rx = Some(agent::spawn(job, ctx.clone()));
+    }
+
+    /// Le bouton Autonome vient de changer : on l'applique tout de suite à la tâche en cours.
+    fn apply_autonomous_live(&mut self) {
+        if !self.running() {
+            return;
+        }
+        let on = self.autonomous;
+        if let Some(f) = &self.autonomous_live {
+            f.store(on, Ordering::Relaxed);
+        }
+        // Phase de plan en cours : le plan s'exécutera (ou non) tout seul à la fin
+        if self.planning_running {
+            self.auto_execute_plan = on;
+        }
+        // Une autorisation attendait une réponse : en mode autonome, on y répond selon les garde-fous
+        if on && self.autonomous_live.is_some() {
+            if let Some(p) = self.pending.take() {
+                let refused = tools::risky(&p.name, &p.args, &self.cwd());
+                if let Some(why) = &refused {
+                    self.entries.push(Entry::Info(
+                        tr("Action refusée automatiquement (mode autonome) : {why}").replace("{why}", why),
+                    ));
+                }
+                let _ = p.reply.send(if refused.is_some() { Decision::Deny } else { Decision::Allow });
+            }
+        }
+        self.entries.push(Entry::Info(
+            if on {
+                tr("Mode autonome pris en compte tout de suite pour la tâche en cours.")
+            } else {
+                tr("Mode autonome coupé : la tâche en cours redemandera ton accord pour les modifications.")
+            }
+            .into(),
+        ));
     }
 
     /// Point de sauvegarde Git avant une tâche de codage (si le dossier est un dépôt Git).
@@ -1272,7 +1318,12 @@ impl BraiseApp {
             verify: if coding { self.verify_cmd() } else { None },
             format: if coding { self.format_cmd() } else { None },
             review: coding && !planning && self.settings.review_enabled,
-            autonomous: coding && !planning && self.autonomous,
+            autonomous: {
+                let f = Arc::new(AtomicBool::new(coding && !planning && self.autonomous));
+                self.autonomous_live = (coding && !planning).then(|| f.clone());
+                self.planning_running = coding && planning;
+                f
+            },
             ask_first: coding && self.autonomous && !self.from_queue,
         };
         self.rx = Some(agent::spawn(job, ctx.clone()));
@@ -1311,7 +1362,7 @@ impl BraiseApp {
             verify: None,
             format: None,
             review: false,
-            autonomous: false,
+            autonomous: Arc::new(AtomicBool::new(false)),
             ask_first: false,
         };
         self.rx = Some(agent::spawn(job, ctx.clone()));
@@ -2479,6 +2530,7 @@ impl BraiseApp {
                 )).clicked()
                 {
                     self.autonomous = !self.autonomous;
+                    self.apply_autonomous_live();
                 }
                 if self.autonomous && !was {
                     self.entries.push(Entry::Info(
