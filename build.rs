@@ -20,6 +20,9 @@ fn main() {
         let mut res = winresource::WindowsResource::new();
         res.set_icon(ico_path.to_str().unwrap());
         res.set("ProductName", "Braise");
+        res.set("CompanyName", "BlaMacfly");
+        res.set("LegalCopyright", "Copyright (c) 2026 BlaMacfly, MIT License");
+        res.set("OriginalFilename", "Braise.exe");
         res.set("FileDescription", "Braise - assistant de code local");
         if let Err(e) = res.compile() {
             println!("cargo:warning=Icône non intégrée au .exe : {e}");

@@ -81,6 +81,16 @@ Au premier lancement, la fenêtre **Moteur & réglages** s'ouvre :
 
 Tout est installé dans `%LOCALAPPDATA%\Braise\` (moteur, modèles, voix). Les réglages sont dans `%APPDATA%\Braise\settings.json`.
 
+### Désinstallation
+
+Ferme Braise, puis supprime :
+- le programme : `%LOCALAPPDATA%\Programs\Braise` (ou le dossier où tu as décompressé le zip) ;
+- les raccourcis *Braise* du menu Démarrer (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Braise.lnk`) et du Bureau ;
+- le moteur, les modèles et les voix : `%LOCALAPPDATA%\Braise` (plusieurs Go) ;
+- les réglages, les conversations et la mémoire personnelle : `%APPDATA%\Braise`. Garde ce dossier si tu comptes réinstaller Braise.
+
+Sous Linux, supprime `~/Applications/Braise.AppImage`, `~/.local/share/applications/braise.desktop` et les dossiers `Braise` de `~/.local/share` et `~/.config`.
+
 ### Linux (AppImage)
 
 Télécharge `Braise-vX.Y.Z-x86_64.AppImage` depuis la [dernière release](https://github.com/BlaMacfly/Braise/releases/latest), puis :
@@ -162,7 +172,11 @@ Il faut Rust (stable) et la chaîne de compilation MSVC.
 - `src/diag.rs` : « Tester mon installation »
 - `src/update.rs` : mises à jour GitHub et installation (raccourcis)
 - `src/icon.rs` + `build.rs` : icône dessinée par le code
-- `cargo test` : 48 tests (boucle agent, mode Plan et sous-sessions, vérification automatique, compaction, sauvegarde, annulation, points de sauvegarde Git, outils, voix, web, recherche sémantique, traductions…). `cargo test -- --ignored` lance en plus une vraie recherche web.
+- `cargo test` : 49 tests (boucle agent, mode Plan et sous-sessions, vérification automatique, compaction, sauvegarde, annulation, points de sauvegarde Git, outils, voix, web, recherche sémantique, traductions…). `cargo test -- --ignored` lance en plus une vraie recherche web.
+
+## Signature du code (Code signing policy)
+
+Les versions Windows ne sont pas encore signées : Windows affiche donc « Éditeur inconnu ». Le projet prépare sa candidature au programme gratuit de SignPath Foundation pour l'open source. Voir la [politique de signature](CODE_SIGNING.md) et la [politique de confidentialité](PRIVACY.md).
 
 ## Licence
 

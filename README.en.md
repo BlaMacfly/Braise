@@ -95,6 +95,16 @@ Prefer to keep LM Studio or Ollama? Choose **Serveur externe** (external server)
 
 Files: the engine, models and voices go to `%LOCALAPPDATA%\Braise\`; settings to `%APPDATA%\Braise\settings.json`; conversations to `%APPDATA%\Braise\conversations\`.
 
+## Uninstalling
+
+Close Braise, then delete:
+- the program: `%LOCALAPPDATA%\Programs\Braise` (or the folder where you extracted the zip);
+- the *Braise* shortcuts in the Start menu (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Braise.lnk`) and on the desktop;
+- the engine, models and voices: `%LOCALAPPDATA%\Braise` (several GB);
+- settings, conversations and personal memory: `%APPDATA%\Braise`. Keep this folder if you plan to reinstall Braise.
+
+On Linux, delete `~/Applications/Braise.AppImage`, `~/.local/share/applications/braise.desktop` and the `Braise` folders in `~/.local/share` and `~/.config`.
+
 ## Voice mode
 
 1. Settings → **Mode vocal** → *Installer le mode vocal* (about 300 MB, once): whisper.cpp (speech recognition), Piper (speech synthesis) and a voice.
@@ -153,6 +163,10 @@ Code layout:
 - `src/diag.rs`: "Test my setup"
 - `src/update.rs`: GitHub updates and installation
 - `src/icon.rs` + `build.rs`: icon drawn by code
+
+## Code signing policy
+
+Windows releases are not signed yet, so Windows shows "Unknown publisher". The project is preparing its application to SignPath Foundation's free program for open source. See the [code signing policy](CODE_SIGNING.md) and the [privacy policy](PRIVACY.md).
 
 ## License
 

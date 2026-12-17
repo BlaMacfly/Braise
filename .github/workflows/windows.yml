@@ -1,0 +1,116 @@
+# Compile Braise pour Windows, signe l'exe avec SignPath et prépare la release en brouillon.
+# - Tag vX.Y.Z poussé : compilation, signature, zip ajouté à une release brouillon.
+#   Publier ce brouillon lance ensuite la fabrication de l'AppImage (appimage.yml).
+# - Lancement manuel : simple test, sans toucher aux releases.
+#
+# La signature est sautée tant que la variable SIGNPATH_ORGANIZATION_ID n'existe pas.
+# Configuration : voir CODE_SIGNING.md.
+
+name: Windows
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    # la signature attend une validation manuelle dans SignPath (5 h au plus)
+    timeout-minutes: 350
+    env:
+      TAG: ${{ github.event_name == 'push' && github.ref_name || '' }}
+    steps:
+      - name: Récupération du code
+        uses: actions/checkout@v7
+
+      - name: Version
+        shell: pwsh
+        run: |
+          $version = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "([^"]+)"').Groups[1].Value
+          if (-not $version) { throw "Version introuvable dans Cargo.toml" }
+          if ($env:TAG -and $env:TAG -ne "v$version") { throw "Le tag $env:TAG ne correspond pas à la version $version de Cargo.toml" }
+          "VERSION=$version" >> $env:GITHUB_ENV
+          "ZIP=Braise-v$version-windows-x64.zip" >> $env:GITHUB_ENV
+
+      - name: Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache de compilation
+        uses: Swatinem/rust-cache@v2
+
+      - name: Compilation
+        run: cargo build --release --locked
+
+      - name: Préparation des fichiers
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force package | Out-Null
+          Copy-Item target/release/braise.exe package/Braise.exe
+          Copy-Item README.md, README.en.md, LICENSE, CODE_SIGNING.md, PRIVACY.md package
+          $info = (Get-Item package/Braise.exe).VersionInfo
+          if ($info.ProductName -ne "Braise" -or $info.ProductVersion -ne $env:VERSION) {
+            throw "Propriétés de l'exe inattendues : $($info.ProductName) $($info.ProductVersion)"
+          }
+
+      - name: Artefact non signé
+        id: unsigned
+        uses: actions/upload-artifact@v7
+        with:
+          name: braise-windows-unsigned
+          path: package
+
+      - name: Signature SignPath
+        if: vars.SIGNPATH_ORGANIZATION_ID != ''
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 18000
+          output-artifact-directory: signed
+          parameters: |
+            version: ${{ toJSON(env.VERSION) }}
+
+      - name: Contrôle de la signature
+        if: vars.SIGNPATH_ORGANIZATION_ID != ''
+        shell: pwsh
+        run: |
+          $sig = Get-AuthenticodeSignature signed/Braise.exe
+          "Statut : $($sig.Status) - signataire : $($sig.SignerCertificate.Subject)"
+          if (-not $sig.SignerCertificate -or $sig.Status -in "NotSigned", "HashMismatch") { throw "Braise.exe n'est pas signé correctement" }
+
+      - name: Zip
+        shell: pwsh
+        run: |
+          $source = if (Test-Path signed/Braise.exe) { "signed" } else { "package" }
+          Compress-Archive -Path "$source/*" -DestinationPath $env:ZIP -Force
+          $sha = (Get-FileHash $env:ZIP -Algorithm SHA256).Hash.ToLower()
+          "**$env:ZIP** ($source) - SHA256 ``$sha``" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Artefact final (pour test)
+        uses: actions/upload-artifact@v7
+        with:
+          name: braise-windows
+          path: ${{ env.ZIP }}
+
+      - name: Ajout à la release (brouillon si elle n'existe pas)
+        if: env.TAG != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view $env:TAG *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $env:TAG --draft --verify-tag --title "Braise $env:TAG" --generate-notes
+            if ($LASTEXITCODE -ne 0) { throw "Création de la release impossible" }
+          }
+          gh release upload $env:TAG $env:ZIP --clobber
+          if ($LASTEXITCODE -ne 0) { throw "Envoi du zip impossible" }
