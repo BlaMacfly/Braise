@@ -1,9 +1,11 @@
 //! Boucle agent : le modèle répond, demande des outils, on les exécute, on recommence.
 //! Tourne dans un thread séparé et envoie des événements à l'interface.
 
+use crate::guard::{self, Guard, NOTE, Verdict};
 use crate::i18n::tr;
-use crate::llm::{ChatMessage, Client, StreamEvent, estimate_tokens};
+use crate::llm::{ChatMessage, Client, Finish, StreamEvent, estimate_tokens};
 use crate::tools;
+use crate::trace::{self, Kind, Step, Tracer};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -41,10 +43,89 @@ pub enum AgentEvent {
     StepStart { index: usize, total: usize, title: String },
     StepDone { index: usize, status: StepStatus, summary: String },
     Finished { history: Vec<ChatMessage> },
+    /// Étape du journal de diagnostic
+    Trace(Step),
+    /// Précisions sur l'outil en cours, pour le journal : attente de l'utilisateur (ms), répétitions
+    ToolMeta { waited: u64, repeat: u32 },
+}
+
+/// Garde-fous d'une tâche, réglables par l'utilisateur.
+#[derive(Clone, Debug)]
+pub struct Limits {
+    /// Itérations en mode autonome (hors autonome : `max_steps`)
+    pub auto_max_steps: u32,
+    /// Appels d'outils par tâche (0 = sans limite)
+    pub max_tool_calls: u32,
+    /// Détecter les boucles
+    pub loop_guard: bool,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self { auto_max_steps: 2_000, max_tool_calls: 1_000, loop_guard: true }
+    }
 }
 
 /// Marqueur du résumé ajouté au prompt système lors d'une compaction.
 pub const SUMMARY_MARKER: &str = "\n\n# Résumé de la conversation précédente\n";
+/// À la fin du résumé : les demandes de l'utilisateur, recopiées sans passer par le modèle.
+const REQUESTS_MARKER: &str = "\n\n## Demandes de l'utilisateur, mot pour mot (la plus récente en dernier)\n";
+const REQUEST_SEP: &str = "\n---\n";
+/// Début du résultat de ask_user : ce sont des consignes de l'utilisateur, à ne jamais raccourcir.
+const ANSWERS: &str = "Réponses de l'utilisateur";
+/// Réflexion gardée par message (la fin : c'est là qu'est la décision).
+const REASONING_KEEP: usize = 6_000;
+
+/// Message écrit par Braise et non par l'utilisateur ?
+fn is_auto(t: &str) -> bool {
+    ["[Braise]", "[Vérification automatique]", "[Relecture automatique]", "[Mode autonome]", "[Suite après résumé", "[Note :"]
+        .iter()
+        .any(|p| t.starts_with(p))
+}
+
+/// Garde la fin d'un texte.
+fn keep_end(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut i = s.len() - max;
+    while !s.is_char_boundary(i) {
+        i += 1;
+    }
+    format!("…{}", &s[i..])
+}
+
+/// Demandes de l'utilisateur à conserver mot pour mot quand l'historique est résumé. Sans cela, après un
+/// « continue », l'objectif d'origine disparaissait au premier résumé.
+fn keep_requests(old: &str, msgs: &[ChatMessage], limit: f64) -> Vec<String> {
+    let mut v: Vec<String> = old.split(REQUEST_SEP).map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect();
+    for m in msgs {
+        let t = match m {
+            ChatMessage::Tool { content, .. } if content.starts_with(ANSWERS) => content.as_str(),
+            m => match m.user_text() {
+                Some(t) if !is_auto(t) => t,
+                _ => continue,
+            },
+        };
+        let t = t.trim();
+        let low = t.to_lowercase();
+        let filler = matches!(low.trim_end_matches(['.', '!', ' ']), "" | "continue" | "ok" | "oui" | "go" | "vas-y" | "yes");
+        if filler || v.iter().any(|x| x == t) {
+            continue;
+        }
+        let max = if v.is_empty() { 8_000 } else { 3_000 };
+        v.push(t.chars().take(max).collect());
+    }
+    // au plus 20 % du contexte : on garde la première demande et les plus récentes
+    let budget = (limit * 0.2 * 2.7) as usize;
+    while v.len() > 2 && v.iter().map(String::len).sum::<usize>() > budget {
+        v.remove(1);
+    }
+    for r in v.iter_mut() {
+        truncate_str(r, budget / 2, "…[raccourci]");
+    }
+    v
+}
 
 /// Au-delà de cette part du contexte, on compacte avant d'appeler le modèle.
 const COMPACT_AT: f64 = 0.65;
@@ -84,6 +165,7 @@ pub struct AgentJob {
     pub autonomous: Arc<AtomicBool>,
     /// Cadrage : le modèle peut poser toutes ses questions une seule fois, au tout début (ask_user)
     pub ask_first: bool,
+    pub limits: Limits,
 }
 
 /// Une question de cadrage, avec la réponse proposée par défaut.
@@ -231,17 +313,23 @@ fn shrink_old(job: &mut AgentJob, keep: usize, tool_keep: usize) -> usize {
     let mut n = 0;
     for m in job.history.iter_mut().take(protect).skip(1) {
         match m {
+            ChatMessage::Tool { content, .. } if content.starts_with(ANSWERS) => {}
             ChatMessage::Tool { content, .. } => {
                 if truncate_str(content, tool_keep, "\n…[ancienne sortie raccourcie pour libérer de la mémoire]") {
                     n += 1;
                 }
             }
-            ChatMessage::Assistant { content, tool_calls } => {
+            ChatMessage::Assistant { content, tool_calls, reasoning } => {
                 if truncate_str(content, 1_500, "\n…[raccourci]") {
                     n += 1;
                 }
+                // raccourcie mais jamais retirée : un historique sans réflexion apprend au modèle à ne plus réfléchir
+                if reasoning.len() > 500 {
+                    *reasoning = keep_end(reasoning, 400);
+                    n += 1;
+                }
                 for c in tool_calls.iter_mut() {
-                    if c.arguments.len() > 400 {
+                    if c.arguments.len() > 400 && c.name != "ask_user" {
                         // le contenu des fichiers déjà écrits n'a plus besoin d'être en mémoire
                         let path = serde_json::from_str::<Value>(&c.arguments)
                             .ok()
@@ -347,10 +435,17 @@ fn summarize(job: &mut AgentJob, cut: usize, before: u64, limit: f64, shrunk: us
         },
         _ => (String::new(), String::new()),
     };
+    let (old_summary, old_requests) = match old_summary.split_once(REQUESTS_MARKER) {
+        Some((s, r)) => (s.to_string(), r.to_string()),
+        None => (old_summary, String::new()),
+    };
+    let requests = keep_requests(&old_requests, &job.history[1..cut], limit);
     // Demande en cours (dernier message de l'utilisateur avant la coupe)
-    let cur = job.history[..cut].iter().rposition(|m| m.user_text().is_some());
     let mid_task = cut < job.history.len() && !matches!(job.history.get(cut), Some(m) if m.user_text().is_some());
-    let task = if mid_task { cur.and_then(|i| job.history[i].user_text().map(String::from)) } else { None };
+    let task = mid_task.then(|| {
+        let last = job.history[1..cut].iter().rev().filter_map(|m| m.user_text()).find(|t| !is_auto(t));
+        last.map(String::from).or_else(|| requests.last().cloned()).unwrap_or_default()
+    });
 
     let mut transcript = String::new();
     if !old_summary.is_empty() {
@@ -362,7 +457,7 @@ fn summarize(job: &mut AgentJob, cut: usize, before: u64, limit: f64, shrunk: us
             ChatMessage::UserMedia { text, images } => {
                 ("Utilisateur", format!("{text} [{} image(s) jointe(s)]", images.len()))
             }
-            ChatMessage::Assistant { content, tool_calls } => {
+            ChatMessage::Assistant { content, tool_calls, .. } => {
                 // pas le contenu des fichiers : seulement l'outil et un aperçu des arguments
                 let calls: Vec<String> = tool_calls
                     .iter()
@@ -401,12 +496,18 @@ fn summarize(job: &mut AgentJob, cut: usize, before: u64, limit: f64, shrunk: us
     ];
     match job.client.complete(&req, &job.stop) {
         Ok(summary) if !summary.is_empty() => {
-            let mut new = vec![ChatMessage::System(format!("{sys}{SUMMARY_MARKER}{summary}"))];
+            let requests = if requests.is_empty() {
+                String::new()
+            } else {
+                format!("{REQUESTS_MARKER}{}", requests.join(REQUEST_SEP))
+            };
+            let mut new = vec![ChatMessage::System(format!("{sys}{SUMMARY_MARKER}{summary}{requests}"))];
             if let Some(task) = task {
                 // la coupe tombe au milieu de la tâche : on rappelle la demande, puis les dernières actions
                 new.push(ChatMessage::User(format!(
                     "[Suite après résumé automatique de la mémoire]\nDemande en cours :\n{}\n\n\
-                     Le résumé (dans tes instructions) dit ce qui est déjà fait. Continue exactement où tu en \
+                     Le résumé (dans tes instructions) dit ce qui est déjà fait et rappelle les demandes de \
+                     l'utilisateur mot pour mot. Continue exactement où tu en \
                      étais, sans refaire le travail déjà fait.",
                     task.chars().take(4_000).collect::<String>()
                 )));
@@ -462,6 +563,22 @@ fn memory_rules() -> String {
     s
 }
 
+/// Taille maximale des instructions personnalisées (environ 1 000 tokens).
+pub const CUSTOM_MAX: usize = 4_000;
+
+/// Instructions personnalisées (réglages), ajoutées aux deux prompts.
+fn custom_rules(custom: &str) -> String {
+    let c = custom.trim();
+    if c.is_empty() {
+        return String::new();
+    }
+    let c: String = c.chars().take(CUSTOM_MAX).collect();
+    format!(
+        "\n\n# User instructions\nThe user wrote these standing instructions. Follow them in every answer; more \
+         specific project instructions or a request in the conversation take precedence if they conflict.\n{c}"
+    )
+}
+
 fn web_rules(web: bool) -> String {
     if web {
         "\n\nWeb access: you have web_search and fetch_url. Use them when the answer depends on recent or \
@@ -476,20 +593,20 @@ fn web_rules(web: bool) -> String {
     }
 }
 
-pub fn chat_system_prompt(web: bool) -> String {
+pub fn chat_system_prompt(web: bool, custom: &str) -> String {
     format!(
         "You are Braise, a friendly and knowledgeable assistant whose language model runs entirely on the \
          user's own computer. Today's date is {}. Answer clearly and concisely. Use Markdown when it helps \
          (lists, code blocks). Answer in the same language as the user (often French).{}",
         today(),
-        format!("{}{}", web_rules(web), memory_rules())
+        format!("{}{}{}", web_rules(web), memory_rules(), custom_rules(custom))
     )
 }
 
 pub const VOICE_HINT: &str = "[Mode vocal : la réponse sera lue à voix haute. Réponds de façon naturelle et \
 brève (2 à 4 phrases sauf si on te demande plus), sans Markdown, sans listes ni code.]\n";
 
-pub fn system_prompt(cwd: &Path, web: bool) -> String {
+pub fn system_prompt(cwd: &Path, web: bool, custom: &str) -> String {
     let (os, shell) = if cfg!(windows) {
         ("Windows", "PowerShell")
     } else {
@@ -511,6 +628,7 @@ pub fn system_prompt(cwd: &Path, web: bool) -> String {
     );
     p.push_str(&web_rules(web));
     p.push_str(&memory_rules());
+    p.push_str(&custom_rules(custom));
     if let Ok(extra) = std::fs::read_to_string(cwd.join("BRAISE.md")) {
         p.push_str("\n\n# Project instructions (BRAISE.md)\n");
         p.push_str(&extra);
@@ -687,7 +805,50 @@ fn sync_autonomous_rules(job: &mut AgentJob) {
     }
 }
 
+/// Laisse passer les événements vers l'interface en tenant le journal de diagnostic.
+fn traced(tracer: &std::cell::RefCell<Tracer>, emit: &dyn Fn(AgentEvent), e: AgentEvent) {
+    let mut t = tracer.borrow_mut();
+    let note = |kind, text: &str| Step { kind, detail: trace::clip(text), ..Default::default() };
+    let step = match &e {
+        AgentEvent::ToolStart { id, name, args } => {
+            t.tool_start(id, name, args);
+            None
+        }
+        AgentEvent::ToolMeta { waited, repeat } => {
+            t.waited += waited;
+            t.repeat = t.repeat.max(*repeat);
+            return;
+        }
+        AgentEvent::ToolResult { id, output, is_error } => t.tool_end(id, output, *is_error),
+        AgentEvent::Compacted(m) => Some(t.step(note(Kind::Memory, m))),
+        AgentEvent::Notice(m) => Some(t.step(note(Kind::Info, m))),
+        AgentEvent::Error(m) => Some(t.step(note(Kind::Error, m))),
+        AgentEvent::Trace(s) => {
+            let s = t.step(s.clone());
+            drop(t);
+            return emit(AgentEvent::Trace(s));
+        }
+        _ => None,
+    };
+    drop(t);
+    emit(e);
+    if let Some(s) = step {
+        emit(AgentEvent::Trace(s));
+    }
+}
+
 fn run(mut job: AgentJob, emit: &dyn Fn(AgentEvent)) {
+    let dir = (!cfg!(test)).then(trace::dir);
+    let tracer = std::cell::RefCell::new(Tracer::new(dir.as_deref(), job.turn));
+    let emit: &dyn Fn(AgentEvent) = &|e| traced(&tracer, emit, e);
+    emit(AgentEvent::Trace(Step {
+        kind: Kind::Start,
+        detail: format!(
+            "max_steps={} auto_max_steps={} max_tool_calls={} loop_guard={} autonome={} contexte={}",
+            job.max_steps, job.limits.auto_max_steps, job.limits.max_tool_calls, job.limits.loop_guard, auto(&job), job.ctx_tokens
+        ),
+        ..Default::default()
+    }));
     if job.compact_only {
         if !compact(&mut job, None, emit, true, 0, 0) {
             emit(AgentEvent::Compacted(tr("Rien à résumer pour l'instant.").into()));
@@ -862,7 +1023,7 @@ fn run_plan(job: &mut AgentJob, goal: String, mut steps: Vec<PlanStep>, emit: &d
         report.push_str("\nLe plan s'est arrêté avant la fin. Tu peux corriger puis cliquer de nouveau sur « Exécuter le plan » : les étapes terminées seront sautées.");
     }
     job.history.push(ChatMessage::User("Exécute le plan validé, étape par étape.".into()));
-    job.history.push(ChatMessage::Assistant { content: report.clone(), tool_calls: vec![] });
+    job.history.push(ChatMessage::Assistant { content: report.clone(), tool_calls: vec![], reasoning: String::new() });
     emit(AgentEvent::AssistantStart);
     emit(AgentEvent::TextDelta(report));
 }
@@ -874,6 +1035,81 @@ struct LoopOut {
     last_text: String,
     /// Le modèle a terminé normalement (pas d'erreur ni de limite)
     ended_ok: bool,
+    /// Raison de l'arrêt, pour le journal
+    reason: &'static str,
+}
+
+/// Ajoute une consigne de Braise (dans le dernier message s'il vient déjà de l'utilisateur : certains
+/// modèles refusent deux messages utilisateur de suite).
+fn push_note(job: &mut AgentJob, text: String) {
+    match job.history.last_mut() {
+        Some(ChatMessage::User(t)) => t.push_str(&format!("\n\n{text}")),
+        _ => job.history.push(ChatMessage::User(text)),
+    }
+}
+
+fn model_step(r: &crate::llm::ChatResult, t0: std::time::Instant) -> Step {
+    Step {
+        kind: Kind::Model,
+        name: match r.finish {
+            Finish::Stop => String::new(),
+            Finish::Length => "coupée".into(),
+            Finish::Repetition => "répétition".into(),
+        },
+        detail: trace::clip(&r.content),
+        ms: t0.elapsed().as_millis() as u64,
+        prompt_tokens: r.usage.map(|u| u.prompt_tokens),
+        completion_tokens: r.usage.map(|u| u.completion_tokens),
+        reasoning_chars: r.reasoning.chars().count() as u32,
+        ..Default::default()
+    }
+}
+
+/// Arrêt propre avant la fin : le modèle fait le bilan avec ce qu'il sait déjà, sans outil. Le bilan reste
+/// dans la conversation, donc « continue » repart de là.
+fn stop_with_report(job: &mut AgentJob, why: &str, todos: &[TodoItem], emit: &dyn Fn(AgentEvent)) -> String {
+    emit(AgentEvent::Notice(tr("Tâche interrompue : {why}").replace("{why}", why)));
+    if job.limits.loop_guard {
+        guard::collapse_repeats(&mut job.history);
+    }
+    compact(job, None, emit, false, 0, 1_500);
+    push_note(
+        job,
+        format!(
+            "[Braise] La tâche est interrompue : {why}\nN'appelle plus aucun outil. Réponds maintenant à l'utilisateur, \
+             brièvement, avec ce que tu sais déjà : 1. le résultat ou la réponse obtenue ; 2. ce qui est fait ; \
+             3. ce qui bloque ou reste à faire ; 4. par quoi reprendre."
+        ),
+    );
+    emit(AgentEvent::AssistantStart);
+    let t0 = std::time::Instant::now();
+    let res = job.client.chat_stream(&job.history, &json!([]), &job.stop, &mut |ev| match ev {
+        StreamEvent::Text(t) => emit(AgentEvent::TextDelta(t.to_string())),
+        StreamEvent::Reasoning(t) => emit(AgentEvent::ReasoningDelta(t.to_string())),
+    });
+    let mut text = match res {
+        Ok(r) => {
+            emit(AgentEvent::Trace(model_step(&r, t0)));
+            if r.finish == Finish::Repetition { String::new() } else { r.content }
+        }
+        Err(_) => String::new(),
+    };
+    if text.trim().is_empty() {
+        // le modèle n'y arrive pas : bilan établi par Braise
+        let files = tools::changed_files(job.turn);
+        let left: Vec<&str> = todos.iter().filter(|t| t.status != "done").map(|t| t.text.as_str()).collect();
+        text = tr("Tâche interrompue : {why}").replace("{why}", why);
+        if !files.is_empty() {
+            text.push_str(&format!("\n\n{}\n- {}", tr("Fichiers modifiés :"), files.join("\n- ")));
+        }
+        if !left.is_empty() {
+            text.push_str(&format!("\n\n{}\n- {}", tr("Reste à faire :"), left.join("\n- ")));
+        }
+        text.push_str(&format!("\n\n{}", tr("Envoie « continue » pour reprendre, ou précise ta demande.")));
+        emit(AgentEvent::TextDelta(text.clone()));
+    }
+    job.history.push(ChatMessage::Assistant { content: text.clone(), tool_calls: vec![], reasoning: String::new() });
+    text
 }
 
 /// Lance la commande de vérification ; renvoie (réussite, sortie).
@@ -890,12 +1126,18 @@ fn verify(job: &AgentJob, emit: &dyn Fn(AgentEvent)) -> Option<(bool, String)> {
 }
 
 fn agent_loop(job: &mut AgentJob, defs: &Value, emit: &dyn Fn(AgentEvent), sub_session: bool) -> LoopOut {
+    let out = agent_steps(job, defs, emit, sub_session);
+    emit(AgentEvent::Trace(Step { kind: Kind::End, name: out.reason.into(), ..Default::default() }));
+    out
+}
+
+fn agent_steps(job: &mut AgentJob, defs: &Value, emit: &dyn Fn(AgentEvent), sub_session: bool) -> LoopOut {
     let stopped = |j: &AgentJob| j.stop.load(Ordering::Relaxed);
     // Taille réelle de la dernière requête, donnée par le serveur : (longueur de l'historique, tokens)
     let mut last_real: Option<(usize, u64)> = None;
     // Tokens hors historique : définitions des outils + place pour la réponse du modèle
     let overhead = (defs.to_string().len() as u64) / 3 + 1_500;
-    let mut out = LoopOut { summary: None, last_text: String::new(), ended_ok: false };
+    let mut out = LoopOut { summary: None, last_text: String::new(), ended_ok: false, reason: "arrêt demandé" };
     // fichiers modifiés depuis la dernière vérification
     let mut dirty = false;
     let mut verify_attempts = 0;
@@ -908,7 +1150,16 @@ fn agent_loop(job: &mut AgentJob, defs: &Value, emit: &dyn Fn(AgentEvent), sub_s
     // cadrage : une seule série de questions, avant toute modification
     let mut asked = false;
     // en mode autonome (même activé en cours de route) : pas de vraie limite d'étapes
-    let hard_limit = job.max_steps.max(2_000);
+    let hard_limit = job.max_steps.max(job.limits.auto_max_steps);
+    // détection des boucles
+    let mut watch = Guard::default();
+    let mut tool_count = 0u32;
+    let (mut cuts, mut rambles, mut empties) = (0, 0, 0);
+    let mut warmer = false;
+    if job.limits.loop_guard && guard::collapse_repeats(&mut job.history) > 0 {
+        // conversation reprise après une boucle : ses copies la feraient repartir
+        emit(AgentEvent::Notice(tr("Anciennes répétitions retirées de la mémoire du modèle.").into()));
+    }
 
     for step in 0..hard_limit {
         if stopped(job) {
@@ -921,15 +1172,18 @@ fn agent_loop(job: &mut AgentJob, defs: &Value, emit: &dyn Fn(AgentEvent), sub_s
             last_real = None;
         }
         emit(AgentEvent::AssistantStart);
-        let res = job.client.chat_stream(&job.history, defs, &job.stop, &mut |ev| match ev {
+        let t0 = std::time::Instant::now();
+        let client = if std::mem::take(&mut warmer) { job.client.warmer() } else { job.client.clone() };
+        let res = client.chat_stream(&job.history, defs, &job.stop, &mut |ev| match ev {
             StreamEvent::Text(t) => emit(AgentEvent::TextDelta(t.to_string())),
             StreamEvent::Reasoning(t) => emit(AgentEvent::ReasoningDelta(t.to_string())),
         });
-        let (content, calls) = match res {
+        let (content, calls, reasoning, finish) = match res {
             Ok(r) => {
+                emit(AgentEvent::Trace(model_step(&r, t0)));
                 let used = match r.usage {
                     Some(u) if u.prompt_tokens > 0 => u.prompt_tokens + u.completion_tokens,
-                    _ => estimate_tokens(&job.history) + (r.content.len() / 3) as u64,
+                    _ => estimate_tokens(&job.history) + ((r.content.len() + r.reasoning.len()) / 3) as u64,
                 };
                 // mesure valable pour l'historique + la réponse qui va y être ajoutée
                 last_real = r.usage.filter(|u| u.prompt_tokens > 0).map(|_| (job.history.len() + 1, used));
@@ -939,7 +1193,7 @@ fn agent_loop(job: &mut AgentJob, defs: &Value, emit: &dyn Fn(AgentEvent), sub_s
                 });
                 transient_retries = 0;
                 ctx_attempts = 0;
-                (r.content, r.calls)
+                (r.content, r.calls, r.reasoning, r.finish)
             }
             Err(e) => {
                 let ctx_err = e.contains("context") || e.contains("exceed");
@@ -983,13 +1237,97 @@ fn agent_loop(job: &mut AgentJob, defs: &Value, emit: &dyn Fn(AgentEvent), sub_s
                     ""
                 };
                 emit(AgentEvent::Error(format!("{e}{hint}")));
+                out.reason = "erreur";
                 return out;
             }
         };
         if !content.trim().is_empty() {
             out.last_text = content.clone();
         }
-        job.history.push(ChatMessage::Assistant { content, tool_calls: calls.clone() });
+        // Le modèle répétait sans fin le même passage : on garde le début utile, pas la boucle
+        if finish == Finish::Repetition && !stopped(job) {
+            rambles += 1;
+            emit(AgentEvent::Trace(Step {
+                kind: Kind::Loop,
+                detail: "réponse répétée sans fin, interrompue".into(),
+                ..Default::default()
+            }));
+            let useful: String = if reasoning.is_empty() { &content } else { &reasoning }.chars().take(1_500).collect();
+            job.history.push(ChatMessage::Assistant {
+                content: "[réponse interrompue]".into(),
+                tool_calls: vec![],
+                reasoning: String::new(),
+            });
+            last_real = None;
+            if rambles > 2 {
+                out.last_text =
+                    stop_with_report(job, tr("le modèle répète sans fin le même raisonnement."), &todos, emit);
+                out.reason = "réflexion en boucle";
+                return out;
+            }
+            emit(AgentEvent::Notice(tr("Réflexion en boucle interrompue : Braise demande au modèle de décider.").into()));
+            push_note(
+                job,
+                format!(
+                    "[Braise] Ta réflexion répétait sans fin le même passage et a été interrompue. Elle commençait par :\n\
+                     « {useful} »\nTu as déjà examiné ces points. Décide maintenant : fais la prochaine action concrète, \
+                     ou réponds si la demande est satisfaite."
+                ),
+            );
+            warmer = true;
+            continue;
+        }
+        let same_text = watch.note_text(&content);
+        // Arguments illisibles (réponse coupée) : gardés tels quels, ils feraient échouer toutes les requêtes suivantes
+        let mut kept = calls.clone();
+        for c in kept.iter_mut() {
+            let readable = serde_json::from_str::<Value>(&c.arguments).is_ok_and(|v| v.is_object());
+            if !c.arguments.trim().is_empty() && !readable {
+                c.arguments = json!({"note": "[arguments illisibles]"}).to_string();
+            }
+        }
+        let empty = content.trim().is_empty();
+        job.history.push(ChatMessage::Assistant {
+            content,
+            tool_calls: kept,
+            reasoning: keep_end(&reasoning, REASONING_KEEP),
+        });
+
+        // Réponse coupée faute de place, ou vide : ce n'est pas une fin de tâche
+        if calls.is_empty() && !stopped(job) && (finish == Finish::Length || empty) {
+            let cut = finish == Finish::Length;
+            let tries = if cut { &mut cuts } else { &mut empties };
+            *tries += 1;
+            if *tries > 2 {
+                let (why, reason) = if cut {
+                    (tr("la réponse du modèle dépasse la place disponible dans sa mémoire."), "réponse coupée")
+                } else {
+                    (tr("le modèle renvoie des réponses vides."), "réponses vides")
+                };
+                out.last_text = stop_with_report(job, why, &todos, emit);
+                out.reason = reason;
+                return out;
+            }
+            if cut {
+                emit(AgentEvent::Notice(tr("Réponse coupée faute de place : mémoire libérée, le modèle reprend.").into()));
+                compact(job, None, emit, false, 1, overhead);
+                last_real = None;
+                push_note(
+                    job,
+                    "[Braise] Ta réponse a été coupée faute de place. Reprends où tu en étais, en allant plus directement \
+                     au but ; écris les gros fichiers en plusieurs fois."
+                        .into(),
+                );
+            } else {
+                push_note(
+                    job,
+                    "[Braise] Ta dernière réponse était vide. Si la demande est satisfaite, donne ta réponse finale ; \
+                     sinon, fais la prochaine action."
+                        .into(),
+                );
+            }
+            continue;
+        }
 
         if calls.is_empty() {
             // Le modèle a fini : formatage puis vérification automatique si des fichiers ont changé
@@ -1022,7 +1360,8 @@ fn agent_loop(job: &mut AgentJob, defs: &Value, emit: &dyn Fn(AgentEvent), sub_s
                 }
             }
             // Mode autonome : s'il reste des tâches dans sa liste, le modèle repart
-            if auto(job) && nudges < 6 {
+            // (sauf s'il redonne la même réponse : insister ne servirait à rien)
+            if auto(job) && nudges < 6 && same_text < 3 {
                 let pending: Vec<String> =
                     todos.iter().filter(|t| t.status != "done").map(|t| format!("- {}", t.text)).collect();
                 if !pending.is_empty() {
@@ -1040,17 +1379,32 @@ fn agent_loop(job: &mut AgentJob, defs: &Value, emit: &dyn Fn(AgentEvent), sub_s
                 }
             }
             out.ended_ok = true;
+            out.reason = "terminé";
             return out;
         }
 
         let mut finished_step = false;
+        let mut halt: Option<String> = None;
+        let mut cleanup = false;
         for call in calls {
+            tool_count += 1;
             let parsed: Result<Value, String> = if call.arguments.trim().is_empty() {
                 Ok(json!({}))
             } else {
                 serde_json::from_str(&call.arguments)
-                    .map_err(|e| format!("Arguments JSON invalides ({e}) : {}", call.arguments))
+                    .map_err(|e| {
+                        let start: String = call.arguments.chars().take(300).collect();
+                        format!("Arguments JSON invalides ou coupés ({e}) : {start}")
+                    })
+                    .and_then(|v: Value| match v["note"].as_str() {
+                        // le modèle recopie le marqueur laissé par la compaction au lieu de vrais arguments
+                        Some(n) if n.starts_with('[') => {
+                            Err("Ce texte est un marqueur de mémoire, pas un argument. Donne les vrais arguments de l'outil.".into())
+                        }
+                        _ => Ok(v),
+                    })
             };
+            let args_seen = parsed.clone().unwrap_or_else(|_| json!(call.arguments));
             let args_for_ui = parsed.clone().unwrap_or_else(|_| json!({"raw": call.arguments}));
             emit(AgentEvent::ToolStart { id: call.id.clone(), name: call.name.clone(), args: args_for_ui });
 
@@ -1075,8 +1429,10 @@ fn agent_loop(job: &mut AgentJob, defs: &Value, emit: &dyn Fn(AgentEvent), sub_s
                         } else {
                             let (rtx, rrx) = mpsc::channel();
                             emit(AgentEvent::Questions { questions: questions.clone(), reply: rtx });
+                            let asked_at = std::time::Instant::now();
                             let answers = rrx.recv().unwrap_or_default();
-                            let mut txt = String::from("Réponses de l'utilisateur (vide = ta proposition par défaut) :\n");
+                            emit(AgentEvent::ToolMeta { waited: asked_at.elapsed().as_millis() as u64, repeat: 0 });
+                            let mut txt = format!("{ANSWERS} (vide = ta proposition par défaut) :\n");
                             for (k, q) in questions.iter().enumerate() {
                                 let a = answers.get(k).map(|s| s.trim()).unwrap_or("");
                                 let a = if a.is_empty() { format!("(par défaut) {}", q.default) } else { a.to_string() };
@@ -1167,7 +1523,10 @@ fn agent_loop(job: &mut AgentJob, defs: &Value, emit: &dyn Fn(AgentEvent), sub_s
                     {
                         let (rtx, rrx) = mpsc::channel();
                         emit(AgentEvent::Permission { name: call.name.clone(), args: args.clone(), reply: rtx });
-                        match rrx.recv() {
+                        let asked_at = std::time::Instant::now();
+                        let decision = rrx.recv();
+                        emit(AgentEvent::ToolMeta { waited: asked_at.elapsed().as_millis() as u64, repeat: 0 });
+                        match decision {
                             Ok(Decision::Allow) => true,
                             Ok(Decision::AllowSession) => {
                                 job.auto_approve.store(true, Ordering::Relaxed);
@@ -1194,24 +1553,77 @@ fn agent_loop(job: &mut AgentJob, defs: &Value, emit: &dyn Fn(AgentEvent), sub_s
                 }
             };
 
+            // Cet appel a-t-il appris quelque chose ?
+            let mut note = None;
+            if job.limits.loop_guard && !stopped(job) {
+                let (repeat, verdict) = watch.record(&call.name, &args_seen, &output, is_error);
+                emit(AgentEvent::ToolMeta { waited: 0, repeat });
+                note = match verdict {
+                    Verdict::Fine if same_text >= 4 => Some(
+                        "Tu annonces la même chose depuis plusieurs tours. Vérifie que tu avances vraiment vers la demande."
+                            .to_string(),
+                    ),
+                    Verdict::Fine => None,
+                    Verdict::Warn(m) => Some(m),
+                    Verdict::Recover(m) => {
+                        cleanup = true;
+                        Some(m)
+                    }
+                    Verdict::Stop(m) => {
+                        halt = Some(m.clone());
+                        Some(m)
+                    }
+                };
+            }
             emit(AgentEvent::ToolResult { id: call.id.clone(), output: output.clone(), is_error });
-            job.history.push(ChatMessage::Tool {
-                call_id: call.id,
-                content: if is_error { format!("Error: {output}") } else { output },
-            });
+            let mut content = if is_error { format!("Error: {output}") } else { output };
+            if let Some(n) = note {
+                emit(AgentEvent::Trace(Step {
+                    kind: Kind::Loop,
+                    name: call.name.clone(),
+                    detail: n.clone(),
+                    ..Default::default()
+                }));
+                content.push_str(&format!("{NOTE}{n}"));
+            }
+            job.history.push(ChatMessage::Tool { call_id: call.id, content });
+        }
+        if cleanup && halt.is_none() {
+            emit(AgentEvent::Notice(tr("Boucle détectée : Braise demande au modèle de changer d'approche.").into()));
+            // le dernier tour porte la consigne : il est mis à part pendant le nettoyage
+            let at = job.history.iter().rposition(|m| matches!(m, ChatMessage::Assistant { .. })).unwrap_or(0);
+            let last = job.history.split_off(at);
+            guard::collapse_repeats(&mut job.history);
+            job.history.extend(last);
+            last_real = None;
+            warmer = true;
         }
         if finished_step {
             out.ended_ok = true;
+            out.reason = "terminé";
             return out;
         }
 
         let limit = if auto(job) { hard_limit } else { job.max_steps };
-        if step + 1 >= limit {
-            emit(AgentEvent::Error(
-                tr("Limite de {n} étapes atteinte. Envoie « continue » pour poursuivre.").replace("{n}", &limit.to_string()),
-            ));
+        if stopped(job) {
             break;
         }
+        let max_tools = job.limits.max_tool_calls;
+        let (why, reason) = if halt.is_some() {
+            (tr("boucle détectée, les mêmes actions se répètent sans rien apporter.").to_string(), "boucle détectée")
+        } else if step + 1 >= limit {
+            (tr("limite de {n} étapes atteinte (modifiable dans les réglages).").replace("{n}", &limit.to_string()), "limite d'étapes")
+        } else if max_tools > 0 && tool_count >= max_tools {
+            (
+                tr("limite de {n} appels d'outils atteinte (modifiable dans les réglages).").replace("{n}", &max_tools.to_string()),
+                "limite d'outils",
+            )
+        } else {
+            continue;
+        };
+        out.last_text = stop_with_report(job, &why, &todos, emit);
+        out.reason = reason;
+        return out;
     }
     out
 }
@@ -1270,7 +1682,7 @@ mod tests {
         let cwd = std::env::current_dir().unwrap();
         let job = AgentJob {
             client: Client::new(&url, "test", "", 0.2),
-            history: vec![ChatMessage::System(system_prompt(&cwd, false)), ChatMessage::User("liste".into())],
+            history: vec![ChatMessage::System(system_prompt(&cwd, false, "")), ChatMessage::User("liste".into())],
             cwd,
             max_steps: 5,
             stop: Arc::new(AtomicBool::new(false)),
@@ -1287,6 +1699,7 @@ mod tests {
             review: false,
             autonomous: Arc::new(AtomicBool::new(false)),
             ask_first: false,
+            limits: Limits::default(),
         };
         let events = std::sync::Mutex::new(Vec::new());
         run(job, &|e| events.lock().unwrap().push(e));
@@ -1372,6 +1785,7 @@ mod tests {
             review: false,
             autonomous: Arc::new(AtomicBool::new(false)),
             ask_first: false,
+            limits: Limits::default(),
         }
     }
 
@@ -1382,9 +1796,9 @@ mod tests {
         let history = vec![
             ChatMessage::System("Système".into()),
             ChatMessage::User(format!("Première demande {big}")),
-            ChatMessage::Assistant { content: format!("Réponse {big}"), tool_calls: vec![] },
+            ChatMessage::Assistant { content: format!("Réponse {big}"), tool_calls: vec![], reasoning: String::new() },
             ChatMessage::User(format!("Deuxième demande {big}")),
-            ChatMessage::Assistant { content: format!("Réponse {big}"), tool_calls: vec![] },
+            ChatMessage::Assistant { content: format!("Réponse {big}"), tool_calls: vec![], reasoning: String::new() },
             ChatMessage::User("Demande en cours".into()),
         ];
         let mut job = job_with(&url, history, 3000);
@@ -1408,13 +1822,13 @@ mod tests {
         let history = vec![
             ChatMessage::System("Système".into()),
             ChatMessage::User("lis le fichier".into()),
-            ChatMessage::Assistant { content: String::new(), tool_calls: vec![crate::llm::ToolCall { id: "a".into(), name: "read_file".into(), arguments: "{}".into() }] },
+            ChatMessage::Assistant { content: String::new(), tool_calls: vec![crate::llm::ToolCall { id: "a".into(), name: "read_file".into(), arguments: "{}".into() }], reasoning: String::new() },
             ChatMessage::Tool { call_id: "a".into(), content: out },
-            ChatMessage::Assistant { content: "ok".into(), tool_calls: vec![] },
+            ChatMessage::Assistant { content: "ok".into(), tool_calls: vec![], reasoning: String::new() },
             ChatMessage::User("et maintenant ?".into()),
-            ChatMessage::Assistant { content: "bien".into(), tool_calls: vec![] },
+            ChatMessage::Assistant { content: "bien".into(), tool_calls: vec![], reasoning: String::new() },
             ChatMessage::User("merci".into()),
-            ChatMessage::Assistant { content: "de rien".into(), tool_calls: vec![] },
+            ChatMessage::Assistant { content: "de rien".into(), tool_calls: vec![], reasoning: String::new() },
         ];
         // Pas de serveur : si l'étape 1 suffit, aucun appel au modèle n'est fait.
         let mut job = job_with("http://127.0.0.1:9/v1", history, 3000);
@@ -1438,7 +1852,7 @@ mod tests {
         let history = vec![
             ChatMessage::System("Système".into()),
             ChatMessage::User("Parle-moi de Rust".into()),
-            ChatMessage::Assistant { content: "Rust est un langage…".into(), tool_calls: vec![] },
+            ChatMessage::Assistant { content: "Rust est un langage…".into(), tool_calls: vec![], reasoning: String::new() },
         ];
         let mut job = job_with(&url, history, 32768);
         job.compact_only = true;
@@ -1660,6 +2074,22 @@ mod tests {
     }
 
     #[test]
+    fn custom_instructions_reach_both_prompts() {
+        let dir = std::env::temp_dir().join("braise_test_custom_instructions");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("BRAISE.md"), "REGLE_PROJET").unwrap();
+        let code = system_prompt(&dir, false, "  REGLE_PERSO  ");
+        let chat = chat_system_prompt(false, "REGLE_PERSO");
+        assert!(chat.contains("# User instructions") && chat.ends_with("REGLE_PERSO"));
+        // les consignes du projet viennent après, donc priment
+        assert!(code.find("REGLE_PERSO").unwrap() < code.find("REGLE_PROJET").unwrap());
+        // champ vide : rien n'est ajouté ; texte trop long : coupé sans casser les accents
+        assert!(!chat_system_prompt(false, " \n").contains("# User instructions"));
+        assert!(custom_rules(&"é".repeat(CUSTOM_MAX + 50)).matches('é').count() == CUSTOM_MAX);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn autonomous_can_be_switched_on_during_a_task() {
         let (url, server) = scripted_server(vec![
             vec![call("w1", "write_file", json!({"path": "a.txt", "content": "un"}))],
@@ -1741,6 +2171,7 @@ mod tests {
                     name: "write_file".into(),
                     arguments: json!({"path": format!("src/f{i}.rs"), "content": content}).to_string(),
                 }],
+                reasoning: String::new(),
             });
             history.push(ChatMessage::Tool {
                 call_id: format!("w{i}"),
@@ -1801,5 +2232,209 @@ mod tests {
         let events = events.into_inner().unwrap();
         assert!(!events.iter().any(|e| matches!(e, AgentEvent::Error(_))), "plus d'erreur finale");
         assert!(events.iter().any(|e| matches!(e, AgentEvent::Notice(n) if n.contains("33129 tokens"))));
+    }
+
+    /// Lance une tâche scénarisée ; renvoie (requêtes reçues, événements, historique final).
+    fn play(name: &str, script: Vec<Vec<Value>>, tweak: impl FnOnce(&mut AgentJob)) -> (Vec<String>, Vec<AgentEvent>, Vec<ChatMessage>) {
+        let (url, server) = scripted_server(script);
+        let dir = tmp_project(name);
+        std::fs::write(dir.join("notes.txt"), "contenu du fichier de notes, toujours le même").unwrap();
+        let mut job = job_with(&url, vec![ChatMessage::System("s".into()), ChatMessage::User("analyse le projet".into())], 32768);
+        job.cwd = dir.clone();
+        job.tools = true;
+        job.max_steps = 100;
+        tweak(&mut job);
+        let events = std::sync::Mutex::new(Vec::new());
+        run(job, &|e| events.lock().unwrap().push(e));
+        let bodies = server.join().unwrap();
+        let events = events.into_inner().unwrap();
+        let hist = events.iter().find_map(|e| match e { AgentEvent::Finished { history } => Some(history.clone()), _ => None }).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        (bodies, events, hist)
+    }
+
+    fn steps_of(events: &[AgentEvent]) -> Vec<Step> {
+        events.iter().filter_map(|e| match e { AgentEvent::Trace(s) => Some(s.clone()), _ => None }).collect()
+    }
+
+    fn thought(t: &str) -> Value {
+        json!({"choices":[{"delta":{"reasoning_content":t}}]})
+    }
+
+    /// La cause de la boucle observée : la réflexion était affichée mais jamais renvoyée au modèle.
+    #[test]
+    fn past_reasoning_is_sent_back() {
+        let (bodies, _, hist) = play("reason", vec![
+            vec![thought("Je dois lire notes.txt d'abord."), call("a", "read_file", json!({"path": "notes.txt"}))],
+            vec![text("Fini.")],
+        ], |_| {});
+        assert!(bodies[1].contains(r#""reasoning_content":"Je dois lire notes.txt d'abord.""#));
+        // et elle survit à l'enregistrement, sans gêner les anciennes conversations
+        let back: Vec<ChatMessage> = serde_json::from_str(&serde_json::to_string(&hist).unwrap()).unwrap();
+        assert!(matches!(&back[2], ChatMessage::Assistant { reasoning, .. } if reasoning.contains("notes.txt")));
+        let old: ChatMessage = serde_json::from_str(r#"{"Assistant":{"content":"x","tool_calls":[]}}"#).unwrap();
+        assert!(old.to_json().get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn identical_calls_end_with_a_report() {
+        let mut script: Vec<Vec<Value>> =
+            (0..10).map(|i| vec![call(&format!("c{i}"), "read_file", json!({"path": "notes.txt"}))]).collect();
+        script.push(vec![text("Bilan : le fichier est lu, il reste à décider.")]);
+        let (bodies, events, hist) = play("boucle", script, |_| {});
+        assert!(bodies[3].contains("déjà été fait 3 fois"), "averti au 3e appel identique");
+        assert!(bodies[5].contains("action DIFFÉRENTE"), "puis changement d'approche demandé");
+        assert!(bodies[10].contains("La tâche est interrompue") && !bodies[10].contains("\"tools\""), "bilan demandé sans outil");
+        // les copies ne restent pas dans l'historique : elles entretiendraient la boucle à la reprise
+        assert!(bodies[10].matches("\"role\":\"tool\"").count() <= 2, "{}", bodies[10]);
+        assert!(matches!(hist.last(), Some(ChatMessage::Assistant { content, .. }) if content.starts_with("Bilan")));
+        let steps = steps_of(&events);
+        let t = trace::totals(&steps);
+        assert_eq!((t.reason.as_str(), t.iterations, t.tools), ("boucle détectée", 11, 10));
+        assert!(t.loops > 0 && steps.iter().any(|s| s.kind == Kind::Tool && s.repeat == 4 && s.detail.contains("notes.txt")));
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::Error(_))));
+    }
+
+    #[test]
+    fn a_warned_model_can_change_course_and_finish() {
+        let mut script: Vec<Vec<Value>> =
+            (0..5).map(|i| vec![call(&format!("c{i}"), "read_file", json!({"path": "notes.txt"}))]).collect();
+        script.push(vec![call("d", "list_dir", json!({"path": "."}))]);
+        script.push(vec![text("Voici la réponse.")]);
+        let (_, events, _) = play("reprise", script, |_| {});
+        assert_eq!(trace::totals(&steps_of(&events)).reason, "terminé");
+    }
+
+    /// Une vraie tâche : le même outil 40 fois avec des arguments différents, puis la même commande
+    /// relancée après chaque modification. Rien ne doit être signalé.
+    #[test]
+    fn complex_task_with_many_calls_is_untouched() {
+        let mut script: Vec<Vec<Value>> = Vec::new();
+        for i in 0..40 {
+            script.push(vec![call(&format!("w{i}"), "write_file", json!({"path": format!("f{i}.txt"), "content": format!("fichier {i}")}))]);
+            script.push(vec![call(&format!("r{i}"), "read_file", json!({"path": format!("f{i}.txt")}))]);
+            script.push(vec![call(&format!("n{i}"), "read_file", json!({"path": "notes.txt"}))]);
+        }
+        script.push(vec![text("Les 40 fichiers sont prêts.")]);
+        let (bodies, events, _) = play("complexe", script, |j| {
+            j.max_steps = 200;
+            j.ctx_tokens = 0;
+            j.turn = 777_001;
+            j.auto_approve.store(true, Ordering::Relaxed);
+        });
+        assert_eq!(bodies.len(), 121);
+        let t = trace::totals(&steps_of(&events));
+        assert_eq!((t.tools, t.loops, t.repeats, t.reason.as_str()), (120, 0, 0, "terminé"));
+        assert!(!bodies[120].contains("[Braise]"));
+    }
+
+    #[test]
+    fn endless_reasoning_is_cut_and_the_task_goes_on() {
+        let endless: Vec<Value> = (0..600).map(|i| thought(&format!("{i}. Assistant: run_command (arcs) — many times\n"))).collect();
+        let (bodies, events, _) = play("rumination", vec![endless, vec![text("Je réponds.")]], |_| {});
+        assert!(bodies[1].contains("répétait sans fin"));
+        let shown: usize = events.iter().map(|e| match e { AgentEvent::ReasoningDelta(t) => t.len(), _ => 0 }).sum();
+        assert!(shown < 8_000, "interrompue tôt : {shown}");
+        let t = trace::totals(&steps_of(&events));
+        assert_eq!((t.loops, t.reason.as_str()), (1, "terminé"));
+    }
+
+    #[test]
+    fn truncated_or_empty_answers_are_not_a_normal_end() {
+        let cut = json!({"choices":[{"delta":{}, "finish_reason": "length"}]});
+        let (bodies, events, _) = play("coupee", vec![
+            vec![thought("Longue réflexion"), cut],
+            vec![],
+            // appel d'outil coupé au milieu de ses arguments
+            vec![json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"x","function":{"name":"write_file","arguments":"{\"path\": \"a.txt\", \"cont"}}]}}]})],
+            vec![text("Voilà.")],
+        ], |_| {});
+        assert!(bodies[1].contains("coupée faute de place") && bodies[2].contains("était vide"));
+        for m in serde_json::from_str::<Value>(&bodies[3]).unwrap()["messages"].as_array().unwrap() {
+            for c in m["tool_calls"].as_array().into_iter().flatten() {
+                assert!(serde_json::from_str::<Value>(c["function"]["arguments"].as_str().unwrap()).is_ok(), "arguments toujours lisibles");
+            }
+        }
+        assert_eq!(trace::totals(&steps_of(&events)).reason, "terminé");
+    }
+
+    #[test]
+    fn limits_stop_with_a_report_and_can_resume() {
+        let calls = |n: usize| -> Vec<Vec<Value>> {
+            (0..n).map(|i| vec![call(&format!("c{i}"), "search", json!({"pattern": format!("mot{i}")}))]).collect()
+        };
+        let mut script = calls(3);
+        script.push(vec![text("Bilan partiel.")]);
+        let (_, events, hist) = play("limite", script, |j| j.limits.max_tool_calls = 3);
+        assert_eq!(trace::totals(&steps_of(&events)).reason, "limite d'outils");
+        // reprise : la conversation est valide et contient le bilan
+        let (bodies, events, _) = play("limite2", vec![vec![text("Terminé.")]], |j| {
+            j.history = hist;
+            j.history.push(ChatMessage::User("continue".into()));
+        });
+        assert!(bodies[0].contains("Bilan partiel.") && bodies[0].contains("mot2"));
+        assert_eq!(trace::totals(&steps_of(&events)).reason, "terminé");
+        // limite d'étapes, et un modèle muet : Braise fait le bilan lui-même
+        let mut script = calls(2);
+        script.push(vec![]);
+        let (_, events, hist) = play("limite3", script, |j| j.max_steps = 2);
+        assert_eq!(trace::totals(&steps_of(&events)).reason, "limite d'étapes");
+        assert!(matches!(hist.last(), Some(ChatMessage::Assistant { content, .. }) if content.contains('2')));
+    }
+
+    /// Après « continue », l'objectif d'origine et les réponses au cadrage survivent à deux résumés.
+    #[test]
+    fn original_request_survives_compactions() {
+        let spec = format!("OBJECTIF : une application météo en Rust. {}", "détail ".repeat(80));
+        let answers = format!("{ANSWERS} (vide = ta proposition par défaut) :\n1. Plateforme ? → {}Windows natif", "x".repeat(600));
+        let mut history = vec![ChatMessage::System("Système".into()), ChatMessage::User(spec)];
+        history.push(ChatMessage::Assistant { content: String::new(), tool_calls: vec![crate::llm::ToolCall { id: "q".into(), name: "ask_user".into(), arguments: "{}".into() }], reasoning: String::new() });
+        history.push(ChatMessage::Tool { call_id: "q".into(), content: answers });
+        for round in 0..2 {
+            history.push(ChatMessage::User("continue".into()));
+            for i in 0..12 {
+                history.push(ChatMessage::Assistant { content: format!("étape {round}-{i} {}", "y".repeat(1_400)), tool_calls: vec![], reasoning: "z".repeat(900) });
+            }
+            let (url, server) = one_shot_server("- résumé du modèle, qui a oublié l'objectif");
+            let mut job = job_with(&url, history, 8_192);
+            assert!(maybe_compact(&mut job, None, &|_| {}));
+            server.join().unwrap();
+            history = job.history;
+            let ChatMessage::System(s) = &history[0] else { panic!() };
+            assert!(s.contains("OBJECTIF : une application météo en Rust"), "résumé {round}");
+            assert!(s.contains("Windows natif"), "réponses au cadrage, résumé {round}");
+            assert_eq!(s.matches("OBJECTIF").count(), 1);
+        }
+    }
+
+    /// Rejoue une conversation enregistrée avec un vrai serveur, pour juger les garde-fous sur un vrai modèle :
+    /// BRAISE_REPLAY=conv.json BRAISE_URL=http://127.0.0.1:8080/v1 BRAISE_CWD=copie_du_projet BRAISE_KEEP=58 \
+    /// cargo test -- --ignored live_replay --nocapture
+    #[test]
+    #[ignore]
+    fn live_replay() {
+        let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} manquant"));
+        let conv: Value = serde_json::from_str(&std::fs::read_to_string(var("BRAISE_REPLAY")).unwrap()).unwrap();
+        let mut history: Vec<ChatMessage> = serde_json::from_value(conv["history"].clone()).unwrap();
+        history.truncate(var("BRAISE_KEEP").parse().unwrap());
+        if let Ok(next) = std::env::var("BRAISE_SAY") {
+            history.push(ChatMessage::User(next));
+        }
+        let mut job = job_with(&var("BRAISE_URL"), history, 32_768);
+        job.client = Client::new(&var("BRAISE_URL"), "test", "", 0.3);
+        job.cwd = PathBuf::from(var("BRAISE_CWD"));
+        job.tools = true;
+        job.max_steps = std::env::var("BRAISE_STEPS").ok().and_then(|s| s.parse().ok()).unwrap_or(20);
+        job.autonomous.store(true, Ordering::Relaxed);
+        job.limits.auto_max_steps = job.max_steps;
+        let steps = std::sync::Mutex::new(Vec::new());
+        run(job, &|e| {
+            if let AgentEvent::Trace(s) = e {
+                let d: String = s.detail.replace('\n', " ").chars().take(150).collect();
+                println!("{:>6} {:?} {} x{} r{} {d}", s.at, s.kind, s.name, s.repeat, s.reasoning_chars);
+                steps.lock().unwrap().push(s);
+            }
+        });
+        println!("{:#?}", trace::totals(&steps.into_inner().unwrap()));
     }
 }

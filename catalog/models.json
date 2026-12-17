@@ -1,0 +1,729 @@
+{
+ "version": 1,
+ "models": [
+  {
+   "repo": "unsloth/Inkling-2-Mini-GGUF",
+   "name": "Inkling 2 Mini",
+   "fr": "Très bon en code et pour utiliser des outils, rapide pour sa taille. Le modèle de référence de Braise.",
+   "en": "Very good at code and tool use, fast for its size. Braise's reference model.",
+   "uses": [
+    "code",
+    "chat",
+    "vision"
+   ],
+   "rank": 90,
+   "active": 5.4,
+   "params": 26.1,
+   "arch": "inkling2_loop",
+   "license": "apache-2.0",
+   "mmproj": [
+    "mmproj-F16.gguf",
+    639348160
+   ],
+   "variants": [
+    {
+     "quant": "UD-IQ3_XXS",
+     "files": [
+      [
+       "Inkling-2-Mini-UD-IQ3_XXS.gguf",
+       11663310784
+      ]
+     ],
+     "spill": 0
+    },
+    {
+     "quant": "UD-Q3_K_XL",
+     "files": [
+      [
+       "Inkling-2-Mini-UD-Q3_K_XL.gguf",
+       13631779296
+      ]
+     ],
+     "spill": 0
+    },
+    {
+     "quant": "UD-IQ4_XS",
+     "files": [
+      [
+       "Inkling-2-Mini-UD-IQ4_XS.gguf",
+       15733756512
+      ]
+     ],
+     "spill": 0
+    },
+    {
+     "quant": "UD-Q4_K_M",
+     "files": [
+      [
+       "Inkling-2-Mini-UD-Q4_K_M.gguf",
+       16610544608
+      ]
+     ],
+     "spill": 0
+    },
+    {
+     "quant": "UD-Q4_K_XL",
+     "files": [
+      [
+       "Inkling-2-Mini-UD-Q4_K_XL.gguf",
+       17629760736
+      ]
+     ],
+     "spill": 0
+    },
+    {
+     "quant": "UD-Q8_K_XL",
+     "files": [
+      [
+       "Inkling-2-Mini-UD-Q8_K_XL.gguf",
+       22867452896
+      ]
+     ],
+     "spill": 0
+    }
+   ]
+  },
+  {
+   "repo": "unsloth/Qwen3.8-27B-GGUF",
+   "name": "Qwen3.8 27B",
+   "fr": "Excellent en code et sur les longues tâches, mais plus lent : tout le modèle travaille à chaque mot.",
+   "en": "Excellent at code and long tasks, but slower: the whole model works on every word.",
+   "uses": [
+    "code",
+    "chat",
+    "vision"
+   ],
+   "rank": 88,
+   "active": 27,
+   "params": 27.3,
+   "arch": "qwen35",
+   "license": "apache-2.0",
+   "mmproj": [
+    "mmproj-F16.gguf",
+    927607488
+   ],
+   "variants": [
+    {
+     "quant": "UD-IQ3_XXS",
+     "files": [
+      [
+       "Qwen3.8-27B-UD-IQ3_XXS.gguf",
+       10934860704
+      ]
+     ],
+     "spill": 0
+    },
+    {
+     "quant": "UD-Q3_K_XL",
+     "files": [
+      [
+       "Qwen3.8-27B-UD-Q3_K_XL.gguf",
+       13146393504
+      ]
+     ],
+     "spill": 0
+    },
+    {
+     "quant": "UD-IQ4_XS",
+     "files": [
+      [
+       "Qwen3.8-27B-UD-IQ4_XS.gguf",
+       14352911264
+      ]
+     ],
+     "spill": 0
+    },
+    {
+     "quant": "UD-Q4_K_M",
+     "files": [
+      [
+       "Qwen3.8-27B-UD-Q4_K_M.gguf",
+       16564259744
+      ]
+     ],
+     "spill": 0
+    },
+    {
+     "quant": "UD-Q5_K_M",
+     "files": [
+      [
+       "Qwen3.8-27B-UD-Q5_K_M.gguf",
+       19870878624
+      ]
+     ],
+     "spill": 0
+    },
+    {
+     "quant": "UD-Q6_K",
+     "files": [
+      [
+       "Qwen3.8-27B-UD-Q6_K.gguf",
+       21980441504
+      ]
+     ],
+     "spill": 0
+    },
+    {
+     "quant": "Q8_0",
+     "files": [
+      [
+       "Qwen3.8-27B-Q8_0.gguf",
+       29047086048
+      ]
+     ],
+     "spill": 0
+    }
+   ]
+  },
+  {
+   "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+   "name": "Qwen4 35B",
+   "fr": "Très récent, conçu pour les longues tâches. Gros téléchargement : une partie reste en mémoire vive ou sur le SSD.",
+   "en": "Very recent, designed for long tasks. Large download: part of it stays in RAM or on the SSD.",
+   "uses": [
+    "code",
+    "chat",
+    "vision"
+   ],
+   "rank": 86,
+   "active": 3,
+   "params": 56.4,
+   "arch": "qwen4exp",
+   "license": "apache-2.0",
+   "mmproj": [
+    "mmproj-F16.gguf",
+    899283200
+   ],
+   "variants": [
+    {
+     "quant": "UD-IQ3_XXS",
+     "files": [
+      [
+       "UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf",
+       17214963808
+      ],
+      [
+       "UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf",
+       11520258240
+      ]
+     ],
+     "spill": 11520258240
+    },
+    {
+     "quant": "UD-Q3_K_XL",
+     "files": [
+      [
+       "UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf",
+       19360743520
+      ],
+      [
+       "UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf",
+       11520258240
+      ]
+     ],
+     "spill": 11520258240
+    },
+    {
+     "quant": "UD-IQ4_XS",
+     "files": [
+      [
+       "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+       20516282464
+      ],
+      [
+       "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf",
+       11520258240
+      ]
+     ],
+     "spill": 11520258240
+    },
+    {
+     "quant": "UD-Q4_K_M",
+     "files": [
+      [
+       "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+       23664328800
+      ],
+      [
+       "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+       11520258240
+      ]
+     ],
+     "spill": 11520258240
+    },
+    {
+     "quant": "UD-Q5_K_M",
+     "files": [
+      [
+       "UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf",
+       27017822816
+      ],
+      [
+       "UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00002-of-00002.gguf",
+       15360344256
+      ]
+     ],
+     "spill": 15360344256
+    },
+    {
+     "quant": "UD-Q6_K",
+     "files": [
+      [
+       "UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf",
+       29186981984
+      ],
+      [
+       "UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00002-of-00002.gguf",
+       21760487616
+      ]
+     ],
+     "spill": 21760487616
+    }
+   ]
+  },
+  {
+   "repo": "ornith-ai/Ornith-1.5-9B-GGUF",
+   "name": "Ornith 1.5 9B",
+   "fr": "Petit modèle spécialisé dans le code et les outils. Bon choix pour une carte de 8 à 12 Go.",
+   "en": "Small model specialised in code and tools. A good choice for an 8 to 12 GB card.",
+   "uses": [
+    "code",
+    "chat",
+    "vision"
+   ],
+   "rank": 74,
+   "active": 9,
+   "params": 9.2,
+   "arch": "qwen35",
+   "license": "mit",
+   "mmproj": [
+    "mmproj-Ornith-1.5-9B-BF16.gguf",
+    921704672
+   ],
+   "variants": [
+    {
+     "quant": "Q4_K_M",
+     "files": [
+      [
+       "Ornith-1.5-9B-Q4_K_M.gguf",
+       5780090816
+      ]
+     ],
+     "spill": 0
+    },
+    {
+     "quant": "Q5_K_M",
+     "files": [
+      [
+       "Ornith-1.5-9B-Q5_K_M.gguf",
+       6642544576
+      ]
+     ],
+     "spill": 0
+    },
+    {
+     "quant": "Q6_K",
+     "files": [
+      [
+       "Ornith-1.5-9B-Q6_K.gguf",
+       7558901696
+      ]
+     ],
+     "spill": 0
+    },
+    {
+     "quant": "Q8_0",
+     "files": [
+      [
+       "Ornith-1.5-9B-Q8_0.gguf",
+       9786060384
+      ]
+     ],
+     "spill": 0
+    }
+   ]
+  },
+  {
+   "repo": "unsloth/gemma-4-26B-A4B-it-GGUF",
+   "name": "Gemma 4 26B",
+   "fr": "Rapide et agréable pour discuter, écrire et lire des images. Moins bon en code.",
+   "en": "Fast and pleasant for chatting, writing and reading images. Weaker at code.",
+   "uses": [
+    "chat",
+    "vision"
+   ],
+   "rank": 70,
+   "active": 4,
+   "params": 25.2,
+   "arch": "gemma4",
+   "license": "apache-2.0",
+   "mmproj": [
+    "mmproj-F16.gguf",
+    1193058784
+   ],
+   "variants": [
+    {
+     "quant": "UD-IQ3_XXS",
+     "files": [
+      [
+       "gemma-4-26B-A4B-it-UD-IQ3_XXS.gguf",
+       11416548832
+      ]
+     ],
+     "spill": 0
+    },
+    {
+     "quant": "UD-Q3_K_XL",
+     "files": [
+      [
+       "gemma-4-26B-A4B-it-UD-Q3_K_XL.gguf",
+       12907280096
+      ]
+     ],
+     "spill": 0
+    },
+    {
+     "quant": "UD-IQ4_XS",
+     "files": [
+      [
+       "gemma-4-26B-A4B-it-UD-IQ4_XS.gguf",
+       13597177568
+      ]
+     ],
+     "spill": 0
+    },
+    {
+     "quant": "UD-Q4_K_M",
+     "files": [
+      [
+       "gemma-4-26B-A4B-it-UD-Q4_K_M.gguf",
+       16947541728
+      ]
+     ],
+     "spill": 0
+    },
+    {
+     "quant": "UD-Q5_K_M",
+     "files": [
+      [
+       "gemma-4-26B-A4B-it-UD-Q5_K_M.gguf",
+       21150365408
+      ]
+     ],
+     "spill": 0
+    },
+    {
+     "quant": "UD-Q6_K",
+     "files": [
+      [
+       "gemma-4-26B-A4B-it-UD-Q6_K.gguf",
+       23172478688
+      ]
+     ],
+     "spill": 0
+    },
+    {
+     "quant": "Q8_0",
+     "files": [
+      [
+       "gemma-4-26B-A4B-it-Q8_0.gguf",
+       26859861728
+      ]
+     ],
+     "spill": 0
+    }
+   ]
+  },
+  {
+   "repo": "unsloth/Qwen3.5-9B-GGUF",
+   "name": "Qwen3.5 9B",
+   "fr": "Polyvalent et léger, pour discuter et lire des images.",
+   "en": "Versatile and light, for chatting and reading images.",
+   "uses": [
+    "chat",
+    "vision"
+   ],
+   "rank": 62,
+   "active": 9,
+   "params": 9.0,
+   "arch": "qwen35",
+   "license": "apache-2.0",
+   "mmproj": [
+    "mmproj-F16.gguf",
+    918166080
+   ],
+   "variants": [
+    {
+     "quant": "Q4_K_M",
+     "files": [
+      [
+       "Qwen3.5-9B-Q4_K_M.gguf",
+       5680522464
+      ]
+     ],
+     "spill": 0
+    },
+    {
+     "quant": "Q5_K_M",
+     "files": [
+      [
+       "Qwen3.5-9B-Q5_K_M.gguf",
+       6577841376
+      ]
+     ],
+     "spill": 0
+    },
+    {
+     "quant": "Q6_K",
+     "files": [
+      [
+       "Qwen3.5-9B-Q6_K.gguf",
+       7458301152
+      ]
+     ],
+     "spill": 0
+    },
+    {
+     "quant": "Q8_0",
+     "files": [
+      [
+       "Qwen3.5-9B-Q8_0.gguf",
+       9527502048
+      ]
+     ],
+     "spill": 0
+    }
+   ]
+  },
+  {
+   "repo": "unsloth/gemma-4-E4B-it-GGUF",
+   "name": "Gemma 4 E4B",
+   "fr": "Pour les petites cartes et les portables. Limité en code.",
+   "en": "For small cards and laptops. Limited at code.",
+   "uses": [
+    "chat",
+    "vision"
+   ],
+   "rank": 50,
+   "active": 4,
+   "params": 7.5,
+   "arch": "gemma4",
+   "license": "apache-2.0",
+   "mmproj": [
+    "mmproj-F16.gguf",
+    990372672
+   ],
+   "variants": [
+    {
+     "quant": "Q4_K_M",
+     "files": [
+      [
+       "gemma-4-E4B-it-Q4_K_M.gguf",
+       4977171584
+      ]
+     ],
+     "spill": 0
+    },
+    {
+     "quant": "Q5_K_M",
+     "files": [
+      [
+       "gemma-4-E4B-it-Q5_K_M.gguf",
+       5481798784
+      ]
+     ],
+     "spill": 0
+    },
+    {
+     "quant": "Q6_K",
+     "files": [
+      [
+       "gemma-4-E4B-it-Q6_K.gguf",
+       7074929792
+      ]
+     ],
+     "spill": 0
+    },
+    {
+     "quant": "Q8_0",
+     "files": [
+      [
+       "gemma-4-E4B-it-Q8_0.gguf",
+       8192953472
+      ]
+     ],
+     "spill": 0
+    }
+   ]
+  },
+  {
+   "repo": "unsloth/Qwen3.5-4B-GGUF",
+   "name": "Qwen3.5 4B",
+   "fr": "Très léger, utilisable sans carte graphique. Réponses simples.",
+   "en": "Very light, usable without a graphics card. Simple answers.",
+   "uses": [
+    "chat",
+    "vision"
+   ],
+   "rank": 46,
+   "active": 4.2,
+   "params": 4.2,
+   "arch": "qwen35",
+   "license": "apache-2.0",
+   "mmproj": [
+    "mmproj-F16.gguf",
+    672423616
+   ],
+   "variants": [
+    {
+     "quant": "Q4_K_M",
+     "files": [
+      [
+       "Qwen3.5-4B-Q4_K_M.gguf",
+       2740937888
+      ]
+     ],
+     "spill": 0
+    },
+    {
+     "quant": "Q5_K_M",
+     "files": [
+      [
+       "Qwen3.5-4B-Q5_K_M.gguf",
+       3143656608
+      ]
+     ],
+     "spill": 0
+    },
+    {
+     "quant": "Q6_K",
+     "files": [
+      [
+       "Qwen3.5-4B-Q6_K.gguf",
+       3525956768
+      ]
+     ],
+     "spill": 0
+    },
+    {
+     "quant": "Q8_0",
+     "files": [
+      [
+       "Qwen3.5-4B-Q8_0.gguf",
+       4482403488
+      ]
+     ],
+     "spill": 0
+    }
+   ]
+  },
+  {
+   "repo": "unsloth/gemma-4-E2B-it-GGUF",
+   "name": "Gemma 4 E2B",
+   "fr": "Pour les ordinateurs modestes : discussion simple et résumés.",
+   "en": "For modest computers: simple chat and summaries.",
+   "uses": [
+    "chat",
+    "vision"
+   ],
+   "rank": 36,
+   "active": 2,
+   "params": 4.6,
+   "arch": "gemma4",
+   "license": "apache-2.0",
+   "mmproj": [
+    "mmproj-F16.gguf",
+    985654080
+   ],
+   "variants": [
+    {
+     "quant": "Q4_K_M",
+     "files": [
+      [
+       "gemma-4-E2B-it-Q4_K_M.gguf",
+       3106738272
+      ]
+     ],
+     "spill": 0
+    },
+    {
+     "quant": "Q5_K_M",
+     "files": [
+      [
+       "gemma-4-E2B-it-Q5_K_M.gguf",
+       3356037216
+      ]
+     ],
+     "spill": 0
+    },
+    {
+     "quant": "Q6_K",
+     "files": [
+      [
+       "gemma-4-E2B-it-Q6_K.gguf",
+       4501721184
+      ]
+     ],
+     "spill": 0
+    },
+    {
+     "quant": "Q8_0",
+     "files": [
+      [
+       "gemma-4-E2B-it-Q8_0.gguf",
+       5048352864
+      ]
+     ],
+     "spill": 0
+    }
+   ]
+  },
+  {
+   "repo": "unsloth/Qwen3.5-2B-GGUF",
+   "name": "Qwen3.5 2B",
+   "fr": "Le plus petit, pour essayer Braise sur presque n'importe quel PC.",
+   "en": "The smallest, to try Braise on almost any PC.",
+   "uses": [
+    "chat"
+   ],
+   "rank": 28,
+   "active": 1.9,
+   "params": 1.9,
+   "arch": "qwen35",
+   "license": "apache-2.0",
+   "mmproj": null,
+   "variants": [
+    {
+     "quant": "Q4_K_M",
+     "files": [
+      [
+       "Qwen3.5-2B-Q4_K_M.gguf",
+       1280835840
+      ]
+     ],
+     "spill": 0
+    },
+    {
+     "quant": "Q6_K",
+     "files": [
+      [
+       "Qwen3.5-2B-Q6_K.gguf",
+       1574961408
+      ]
+     ],
+     "spill": 0
+    },
+    {
+     "quant": "Q8_0",
+     "files": [
+      [
+       "Qwen3.5-2B-Q8_0.gguf",
+       2012012800
+      ]
+     ],
+     "spill": 0
+    }
+   ]
+  }
+ ]
+}

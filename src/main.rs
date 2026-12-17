@@ -2,9 +2,12 @@
 
 mod agent;
 mod app;
+mod catalog;
 mod diag;
 mod engine;
 mod git;
+mod guard;
+mod hardware;
 mod i18n;
 mod icon;
 mod llm;
@@ -14,6 +17,7 @@ mod settings;
 mod store;
 mod theme;
 mod tools;
+mod trace;
 mod update;
 mod voice;
 mod web;

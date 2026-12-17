@@ -69,6 +69,12 @@ pub fn server_exe() -> Option<PathBuf> {
     find_file(&llama_dir(), exe_name())
 }
 
+/// Autre outil livré avec llama.cpp (sans l'extension).
+pub fn tool_exe(name: &str) -> Option<PathBuf> {
+    let file = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
+    find_file(&llama_dir(), &file)
+}
+
 pub fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
     for e in fs::read_dir(dir).ok()?.flatten() {
         let p = e.path();
@@ -118,7 +124,11 @@ fn collect_gguf(dir: &Path, out: &mut Vec<(PathBuf, u64)>, depth: u32) {
             let name = p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
             let is_part = name.contains("-of-") && !name.contains("-00001-of-");
             if name.ends_with(".gguf") && !name.starts_with("mmproj") && !name.contains("imatrix") && !is_part {
-                let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+                let size = if name.contains("-00001-of-") {
+                    model_parts(&p).iter().filter_map(|q| fs::metadata(q).ok()).map(|m| m.len()).sum()
+                } else {
+                    e.metadata().map(|m| m.len()).unwrap_or(0)
+                };
                 // Ignore les petits fichiers auxiliaires (draft models, etc.)
                 if size > 1_000_000_000 {
                     out.push((p, size));
@@ -341,6 +351,36 @@ impl Engine {
         });
     }
 
+    /// Télécharge les fichiers d'un modèle du catalogue (vision, puis le modèle en une ou plusieurs parties).
+    /// `main` est le fichier à charger ensuite. Les fichiers déjà complets ne sont pas repris.
+    pub fn download_files(&self, repo: &str, files: Vec<(String, u64)>, main: &str, ctx: &eframe::egui::Context) {
+        if self.is_busy() {
+            return;
+        }
+        self.cancel.store(false, Ordering::Relaxed);
+        let shared = self.shared.clone();
+        let cancel = self.cancel.clone();
+        let ctx = ctx.clone();
+        let repo = repo.trim().to_string();
+        let dir = repo_dir(&repo);
+        let main = dir.join(Path::new(main).file_name().unwrap_or_default());
+        let all: u64 = files.iter().map(|f| f.1).sum();
+        Self::set(&shared, busy(tr("Préparation du téléchargement"), 0, all), &ctx);
+        std::thread::spawn(move || {
+            let res = fetch_all("https://huggingface.co", &repo, &dir, &files, &cancel, &mut |what, d| {
+                Self::set(&shared, busy(what, d, all), &ctx)
+            });
+            match res {
+                Ok(()) => {
+                    Self::log(&shared, format!("Modèle téléchargé : {}", main.display()));
+                    shared.lock().unwrap().last_download = Some(main);
+                    Self::set(&shared, State::Idle, &ctx);
+                }
+                Err(e) => Self::set(&shared, State::Error(e), &ctx),
+            }
+        });
+    }
+
     /// Lance llama-server avec le modèle choisi.
     pub fn start(
         &self,
@@ -383,10 +423,16 @@ impl Engine {
         cmd
             .args(["--jinja", "--host", "127.0.0.1", "--alias", MODEL_ALIAS])
             .args(["-c", &ctx_size.to_string()])
-            .args(["-ngl", &gpu_layers.to_string()])
             .args(["--port", &port.to_string()])
             // Un seul slot : tout le contexte pour la conversation (sinon il est divisé entre slots parallèles)
             .args(["-np", "1"]);
+        if gpu_layers >= 0 {
+            cmd.args(["-ngl", &gpu_layers.to_string()]);
+        } else {
+            // Automatique : llama.cpp place ce qu'il peut sur la carte et le reste en mémoire vive
+            let margin = if mmproj.is_some() { "2048" } else { "1024" };
+            cmd.args(["--fit", "on", "--fit-target", margin]);
+        }
         if kv_quant {
             // Cache KV en 8 bits : ~2x moins de mémoire vidéo par token de contexte
             // (le cache V quantifié exige la flash attention)
@@ -527,6 +573,58 @@ impl Drop for Engine {
     }
 }
 
+/// Dossier où Braise range les fichiers d'un dépôt.
+pub fn repo_dir(repo: &str) -> PathBuf {
+    models_dir().join(repo.trim().replace('/', "__"))
+}
+
+/// Octets déjà présents pour ce fichier (complet ou interrompu).
+fn on_disk(dir: &Path, file: &str) -> u64 {
+    let dest = dir.join(Path::new(file).file_name().unwrap_or_default());
+    let part = PathBuf::from(format!("{}.part", dest.display()));
+    fs::metadata(&dest).or_else(|_| fs::metadata(&part)).map(|m| m.len()).unwrap_or(0)
+}
+
+/// Le modèle est-il dans le dossier de Braise ? Ceux de LM Studio ne sont jamais supprimés d'ici.
+pub fn is_ours(model: &Path) -> bool {
+    matches!((model.canonicalize(), models_dir().canonicalize()), (Ok(m), Ok(d)) if m.starts_with(&d))
+}
+
+/// Toutes les parties d'un modèle découpé (« -00001-of-00003 »), ou le fichier seul.
+pub fn model_parts(model: &Path) -> Vec<PathBuf> {
+    let name = model.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    if let (Some(i), Some(dir)) = (name.find("-00001-of-"), model.parent()) {
+        let (stem, tail) = (&name[..i], &name[i + "-00001".len()..]);
+        if let Some(n) = tail.strip_prefix("-of-").and_then(|t| t.get(..5)).and_then(|t| t.parse::<u32>().ok()) {
+            return (1..=n).map(|k| dir.join(format!("{stem}-{k:05}{tail}"))).filter(|p| p.is_file()).collect();
+        }
+    }
+    vec![model.to_path_buf()]
+}
+
+/// Supprime un modèle téléchargé par Braise, et ses fichiers annexes s'il était le dernier du dossier.
+pub fn delete_model(model: &Path) -> Result<(), String> {
+    if !is_ours(model) {
+        return Err(tr("Ce modèle n'a pas été téléchargé par Braise.").into());
+    }
+    for p in model_parts(model) {
+        fs::remove_file(&p).map_err(|e| tr("Suppression impossible : {e}").replace("{e}", &e.to_string()))?;
+    }
+    let Some(dir) = model.parent().filter(|d| **d != models_dir()) else { return Ok(()) };
+    let mut left = Vec::new();
+    collect_gguf(dir, &mut left, 0);
+    if left.is_empty() {
+        for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let n = e.file_name().to_string_lossy().to_lowercase();
+            if n.starts_with("mmproj") || n.starts_with("dspark") {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+        let _ = fs::remove_dir(dir); // seulement s'il est vide
+    }
+    Ok(())
+}
+
 fn busy(what: &str, done: u64, total: u64) -> State {
     State::Busy { what: what.to_string(), done, total }
 }
@@ -661,4 +759,99 @@ pub fn find_draft(model: &Path) -> Option<PathBuf> {
         let n = p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
         n.ends_with(".gguf") && (n.starts_with("dspark") || n.contains("dflash") || n.contains("-draft"))
     })
+}
+
+/// Télécharge les fichiers d'un dépôt dans `dir`, en sautant ceux qui sont déjà complets.
+/// `progress` reçoit (étape en cours, octets présents au total).
+fn fetch_all(
+    host: &str,
+    repo: &str,
+    dir: &Path,
+    files: &[(String, u64)],
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(&str, u64),
+) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let all: u64 = files.iter().map(|f| f.1).sum();
+    let have: u64 = files.iter().map(|f| on_disk(dir, &f.0)).sum();
+    let need = all.saturating_sub(have) + 1_000_000_000;
+    if let Some(free) = crate::hardware::disk_free(dir).filter(|f| *f < need) {
+        return Err(tr("Pas assez de place sur le disque : il faut {need}, il reste {free}.")
+            .replace("{need}", &fmt_size(need))
+            .replace("{free}", &fmt_size(free)));
+    }
+    let mut before = 0;
+    for (file, size) in files {
+        let dest = dir.join(Path::new(file).file_name().unwrap_or_default());
+        if fs::metadata(&dest).map(|m| m.len()).ok() != Some(*size) {
+            let url = format!("{host}/{repo}/resolve/main/{file}?download=true");
+            let name = dest.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let what = tr("Téléchargement de {name}").replace("{name}", &name);
+            download(&url, &dest, cancel, &mut |d, _| progress(&what, before + d))?;
+        }
+        before += size;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+
+    /// Installation depuis le catalogue : vision déjà là, première partie à reprendre, seconde à télécharger.
+    #[test]
+    fn installs_a_split_model_and_resumes() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = format!("http://{}", l.local_addr().unwrap());
+        let body = |path: &str| if path.contains("00001") { vec![1u8; 5_000] } else { vec![2u8; 3_000] };
+        let server = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for _ in 0..2 {
+                let (mut s, _) = l.accept().unwrap();
+                let (mut path, mut from) = (String::new(), 0usize);
+                for line in BufReader::new(s.try_clone().unwrap()).lines().map_while(Result::ok) {
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(p) = line.strip_prefix("GET ") {
+                        path = p.split(' ').next().unwrap().to_string();
+                    }
+                    if let Some(r) = line.to_lowercase().strip_prefix("range: bytes=") {
+                        from = r.trim_end_matches('-').parse().unwrap();
+                    }
+                }
+                let data = &body(&path)[from..];
+                let status = if from > 0 { "206 Partial Content" } else { "200 OK" };
+                write!(s, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", data.len()).unwrap();
+                s.write_all(data).unwrap();
+                seen.push((path, from));
+            }
+            seen
+        });
+        let dir = std::env::temp_dir().join(format!("braise_install_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("mmproj-F16.gguf"), [0u8; 100]).unwrap();
+        fs::write(dir.join("M-Q4-00001-of-00002.gguf.part"), [1u8; 2_000]).unwrap();
+        let files = vec![
+            ("mmproj-F16.gguf".to_string(), 100),
+            ("Q4/M-Q4-00001-of-00002.gguf".to_string(), 5_000),
+            ("Q4/M-Q4-00002-of-00002.gguf".to_string(), 3_000),
+        ];
+        fetch_all(&host, "auteur/M-GGUF", &dir, &files, &AtomicBool::new(false), &mut |_, _| {}).unwrap();
+        let seen = server.join().unwrap();
+        assert_eq!(seen[0], ("/auteur/M-GGUF/resolve/main/Q4/M-Q4-00001-of-00002.gguf?download=true".to_string(), 2_000));
+        assert_eq!(seen[1].1, 0);
+        assert_eq!(fs::read(dir.join("M-Q4-00001-of-00002.gguf")).unwrap(), vec![1u8; 5_000]);
+        assert_eq!(fs::read(dir.join("M-Q4-00002-of-00002.gguf")).unwrap().len(), 3_000);
+        // tout est là : aucune connexion
+        fetch_all("http://127.0.0.1:1", "auteur/M-GGUF", &dir, &files, &AtomicBool::new(false), &mut |_, _| {}).unwrap();
+        let parts = model_parts(&dir.join("M-Q4-00001-of-00002.gguf"));
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        // suppression : jamais en dehors du dossier de Braise
+        assert!(delete_model(&dir.join("M-Q4-00001-of-00002.gguf")).is_err());
+        assert!(dir.join("M-Q4-00001-of-00002.gguf").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

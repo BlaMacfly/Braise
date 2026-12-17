@@ -7,6 +7,8 @@ use crate::settings::Settings;
 use crate::voice::{self, Phase, VoiceEvent, VoiceRuntime};
 use crate::update::{self, Release};
 use crate::theme::{self, p as pal};
+use crate::catalog::{self, Catalog};
+use crate::trace;
 use crate::{diag, git, i18n, icon, llm, mcp, rag, store, tools, workspace};
 use crate::i18n::tr;
 use serde::{Deserialize, Serialize};
@@ -320,6 +322,12 @@ struct Pending {
     reply: Sender<Decision>,
 }
 
+/// Ce que le catalogue a demandé, en attente du moteur.
+enum PendingModel {
+    Download(catalog::Install),
+    Start,
+}
+
 pub struct BraiseApp {
     settings: Settings,
     history: Vec<ChatMessage>,
@@ -387,6 +395,14 @@ pub struct BraiseApp {
     diag: Arc<std::sync::Mutex<diag::Report>>,
     /// Panneau de droite (Modifications, Fichiers, Terminal, Problèmes)
     ws: workspace::Workspace,
+    catalog: Catalog,
+    /// Journal de la dernière tâche et sa fenêtre
+    trace: Vec<trace::Step>,
+    show_trace: bool,
+    /// Action du catalogue qui attend que le moteur soit libre ou installé
+    pending_model: Option<PendingModel>,
+    /// Réglages à appliquer quand ce téléchargement du catalogue sera fini
+    install_profile: Option<catalog::Install>,
     /// Recherche dans les conversations
     search: String,
     search_hits: Vec<store::Hit>,
@@ -482,6 +498,11 @@ impl BraiseApp {
             questions: None,
             diag: Default::default(),
             ws: Default::default(),
+            catalog: Catalog::new(),
+            trace: Vec::new(),
+            show_trace: false,
+            pending_model: None,
+            install_profile: None,
             search: String::new(),
             search_hits: Vec::new(),
             search_for: String::new(),
@@ -507,14 +528,18 @@ impl BraiseApp {
             } else {
                 app.entries.push(Entry::Info(
                     i18n::pick(
-                        "Bienvenue dans Braise ! Première utilisation : la fenêtre « Moteur local » va installer \
-                         llama.cpp et le modèle. Tout reste sur ton PC.",
-                        "Welcome to Braise! First run: the “Local engine” window will install \
-                         llama.cpp and the model. Everything stays on your PC.",
+                        "Bienvenue dans Braise ! Première utilisation : le catalogue te conseille un modèle adapté \
+                         à ton PC. Un clic sur « Installer » suffit, le moteur sera installé avec. Tout reste sur ton PC.",
+                        "Welcome to Braise! First run: the catalog recommends a model that suits \
+                         your PC. Just click “Install”, the engine comes with it. Everything stays on your PC.",
                     )
                     .into(),
                 ));
-                app.show_settings = true;
+                if model.is_file() {
+                    app.show_settings = true;
+                } else {
+                    app.catalog.open = true;
+                }
                 app.engine.fetch_remote_files(&app.settings.hf_repo, ctx);
             }
         } else {
@@ -618,6 +643,7 @@ impl BraiseApp {
                 self.history.push(ChatMessage::Assistant {
                     content: "D'accord, je prends note que ces modifications ont été annulées.".into(),
                     tool_calls: vec![],
+                    reasoning: String::new(),
                 });
             }
             Err(e) => self.entries.push(Entry::Error(e)),
@@ -663,6 +689,74 @@ impl BraiseApp {
         );
     }
 
+    /// Actions demandées dans le catalogue de modèles.
+    fn catalog_window(&mut self, ctx: &egui::Context) {
+        let state = self.engine.state();
+        let env = catalog::Env {
+            state: &state,
+            current: std::path::Path::new(&self.settings.model_path),
+            ctx_size: self.settings.ctx_size,
+            kv_quant: self.settings.kv_quant,
+            local: &self.local_models,
+            working: self.rx.is_some() || self.pending_model.is_some(),
+        };
+        let Some(action) = self.catalog.window(ctx, &env) else { return };
+        match action {
+            catalog::Action::Install(i) => {
+                self.engine.stop();
+                self.engine.clear_error();
+                self.pending_model = Some(PendingModel::Download(i));
+            }
+            catalog::Action::Use(p, auto) => {
+                self.engine.stop();
+                self.engine.clear_error();
+                self.settings.integrated = true;
+                self.settings.model_path = p.display().to_string();
+                self.settings.mmproj_path.clear(); // la vision de l'ancien modèle ne va pas avec le nouveau
+                self.settings.gpu_layers = if auto { -1 } else { 999 };
+                self.settings.save();
+                self.pending_model = Some(PendingModel::Start);
+            }
+            catalog::Action::Delete(p) => {
+                if let Err(e) = engine::delete_model(&p) {
+                    self.entries.push(Entry::Error(e));
+                }
+                self.local_models = engine::local_models();
+            }
+            catalog::Action::Refresh => self.local_models = engine::local_models(),
+            catalog::Action::Cancel => {
+                self.pending_model = None;
+                self.engine.cancel();
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    /// Installe d'abord llama.cpp s'il manque, puis télécharge ou démarre le modèle choisi.
+    fn run_pending_model(&mut self, ctx: &egui::Context) {
+        if self.pending_model.is_none() || self.engine.is_busy() {
+            return;
+        }
+        if matches!(self.engine.state(), EngineState::Error(_)) {
+            self.pending_model = None; // l'installation du moteur a échoué : l'erreur est affichée
+            return;
+        }
+        if engine::server_exe().is_none() {
+            self.engine.install_llama(ctx);
+            return;
+        }
+        match self.pending_model.take() {
+            Some(PendingModel::Download(i)) => {
+                self.engine.download_files(&i.repo, i.files.clone(), &i.main, ctx);
+                self.install_profile = Some(i);
+            }
+            Some(PendingModel::Start) => self.start_engine(ctx),
+            None => {}
+        }
+        // llama.cpp vient peut-être d'être installé : il connaît mieux les cartes graphiques
+        self.catalog.detect(ctx);
+    }
+
     fn running(&self) -> bool {
         self.rx.is_some()
     }
@@ -676,8 +770,18 @@ impl BraiseApp {
         let temp = if self.tab == Tab::Code { self.settings.code_temperature } else { self.settings.temperature };
         if self.settings.integrated {
             Client::new(&self.engine.base_url().unwrap_or_default(), engine::MODEL_ALIAS, "", temp)
+                .with_guard(self.settings.loop_guard)
         } else {
             Client::new(&self.settings.base_url, &self.settings.model, &self.settings.api_key, temp)
+                .with_guard(self.settings.loop_guard)
+        }
+    }
+
+    fn limits(&self) -> agent::Limits {
+        agent::Limits {
+            auto_max_steps: self.settings.auto_max_steps.max(1),
+            max_tool_calls: self.settings.max_tool_calls,
+            loop_guard: self.settings.loop_guard,
         }
     }
 
@@ -741,7 +845,7 @@ impl BraiseApp {
 
     /// Instructions de l'onglet Codage, avec la carte du dépôt si elle est activée.
     fn code_system_prompt(&self, cwd: &std::path::Path, web: bool) -> String {
-        let mut s = agent::system_prompt(cwd, web);
+        let mut s = agent::system_prompt(cwd, web, &self.settings.custom_instructions);
         if self.settings.repo_map {
             let map = tools::repo_map(cwd, 6_000);
             if !map.trim().is_empty() {
@@ -803,6 +907,7 @@ impl BraiseApp {
                 ),
         ));
         self.stop.store(false, Ordering::Relaxed);
+        self.trace.clear();
         self.turn = store::now() * 1000 + (self.turn % 1000) + 1;
         self.checkpoint(&format!("plan : {}", plan.goal));
         self.task_started = Some(std::time::Instant::now());
@@ -830,6 +935,7 @@ impl BraiseApp {
                 f
             },
             ask_first: false,
+            limits: self.limits(),
         };
         self.rx = Some(agent::spawn(job, ctx.clone()));
     }
@@ -1249,7 +1355,7 @@ impl BraiseApp {
         self.settings.save();
         // Prompt système recalculé à chaque envoi (date, accès web à jour)
         let web = self.settings.web_access;
-        let sys = if coding { self.code_system_prompt(&cwd, web) } else { agent::chat_system_prompt(web) };
+        let sys = if coding { self.code_system_prompt(&cwd, web) } else { agent::chat_system_prompt(web, &self.settings.custom_instructions) };
         match self.history.first_mut() {
             Some(ChatMessage::System(s)) => {
                 // garder le résumé d'une éventuelle compaction
@@ -1282,6 +1388,7 @@ impl BraiseApp {
         self.entries.push(Entry::User(shown));
         self.save_current();
         self.stop.store(false, Ordering::Relaxed);
+        self.trace.clear();
         self.turn = store::now() * 1000 + (self.turn % 1000) + 1; // identifiant unique du tour
         if coding {
             self.checkpoint(&text);
@@ -1325,6 +1432,7 @@ impl BraiseApp {
                 f
             },
             ask_first: coding && self.autonomous && !self.from_queue,
+            limits: self.limits(),
         };
         self.rx = Some(agent::spawn(job, ctx.clone()));
     }
@@ -1344,6 +1452,7 @@ impl BraiseApp {
         }
         self.entries.push(Entry::Info(tr("Résumé de la conversation en cours…").into()));
         self.stop.store(false, Ordering::Relaxed);
+        self.trace.clear();
         self.turn = store::now() * 1000 + (self.turn % 1000) + 1;
         let job = AgentJob {
             client: self.client(),
@@ -1364,6 +1473,7 @@ impl BraiseApp {
             review: false,
             autonomous: Arc::new(AtomicBool::new(false)),
             ask_first: false,
+            limits: self.limits(),
         };
         self.rx = Some(agent::spawn(job, ctx.clone()));
     }
@@ -1468,6 +1578,14 @@ impl BraiseApp {
                 self.entries.push(Entry::Info(tr("Vision installée. Redémarrage du moteur…").into()));
             } else {
                 self.settings.model_path = p.display().to_string();
+                if let Some(i) = self.install_profile.take().filter(|i| p.ends_with(i.main.rsplit('/').next().unwrap_or(&i.main))) {
+                    // réglages calculés par le catalogue pour cette machine
+                    self.settings.integrated = true;
+                    self.settings.mmproj_path.clear();
+                    self.settings.vision = i.vision;
+                    self.settings.ctx_size = i.ctx;
+                    self.settings.gpu_layers = if i.auto_layers { -1 } else { 999 };
+                }
                 self.local_models = engine::local_models();
                 self.entries.push(Entry::Info(tr("Modèle téléchargé. Démarrage du moteur…").into()));
             }
@@ -1475,6 +1593,7 @@ impl BraiseApp {
             self.engine.stop();
             self.start_engine(ctx);
         }
+        self.run_pending_model(ctx);
         // Résultat de la vérification des mises à jour
         if let Some(rx) = &self.update_rx {
             if let Ok(res) = rx.try_recv() {
@@ -1613,6 +1732,8 @@ impl BraiseApp {
                             Entry::Info(line)
                         });
                     }
+                    AgentEvent::Trace(s) => self.trace.push(s),
+                    AgentEvent::ToolMeta { .. } => {}
                     AgentEvent::Finished { history } => {
                         self.history = history;
                         finished = true;
@@ -1636,6 +1757,11 @@ impl BraiseApp {
             self.focus_input = true;
             if self.stop.load(Ordering::Relaxed) {
                 self.entries.push(Entry::Info(tr("Arrêté.").into()));
+            }
+            // Bilan chiffré des tâches à plusieurs étapes
+            let t = trace::totals(&self.trace);
+            if t.tools > 0 || t.loops > 0 {
+                self.entries.push(Entry::Info(trace::summary(&t, self.trace.last().map_or(0, |s| s.at))));
             }
             let files = tools::changed_files(self.turn);
             let n_files = files.len();
@@ -1811,7 +1937,18 @@ impl BraiseApp {
     }
 
     /// Jauge « mémoire » : place occupée dans le contexte du modèle + vitesse.
-    fn context_gauge(&self, ui: &mut egui::Ui) {
+    fn context_gauge(&mut self, ui: &mut egui::Ui) {
+        if ui
+            .add(egui::Button::new(RichText::new(tr("Diagnostic")).color(pal().weak).small()).small().frame(false))
+            .on_hover_text(tr("Voir chaque étape de la dernière tâche : durée, outils, répétitions, raison de l'arrêt"))
+            .clicked()
+        {
+            self.show_trace = !self.show_trace;
+            if self.show_trace && self.trace.is_empty() {
+                self.trace = trace::last();
+            }
+        }
+        ui.label(RichText::new("·").color(pal().weak).small());
         let limit = self.settings.ctx_size.max(1) as u64;
         let (used, exact) = match self.cur.ctx_used {
             Some(u) => (u, true),
@@ -2687,6 +2824,8 @@ impl BraiseApp {
                     ui.separator();
                     self.rag_section(ui, ctx);
                     ui.separator();
+                    self.instructions_section(ui);
+                    ui.separator();
                     self.memory_section(ui);
                     ui.separator();
                     self.install_section(ui);
@@ -2729,7 +2868,18 @@ impl BraiseApp {
                         ui.add(egui::Slider::new(&mut self.settings.temperature, 0.0..=1.5));
                         ui.end_row();
                         ui.label(tr("Étapes max par demande"));
-                        ui.add(egui::DragValue::new(&mut self.settings.max_steps).range(1..=500));
+                        ui.add(egui::DragValue::new(&mut self.settings.max_steps).range(1..=5_000));
+                        ui.end_row();
+                        ui.label(tr("Étapes max en mode autonome"));
+                        ui.add(egui::DragValue::new(&mut self.settings.auto_max_steps).range(1..=20_000));
+                        ui.end_row();
+                        ui.label(tr("Appels d'outils max par demande"));
+                        ui.add(egui::DragValue::new(&mut self.settings.max_tool_calls).range(0..=20_000))
+                            .on_hover_text(tr("0 = sans limite"));
+                        ui.end_row();
+                        ui.label(tr("Boucles"));
+                        ui.checkbox(&mut self.settings.loop_guard, tr("Détecter et interrompre les boucles"))
+                            .on_hover_text(tr("Braise repère les appels refaits à l'identique et les réflexions sans fin, demande au modèle de changer d'approche, puis arrête la tâche avec un bilan. Les répétitions utiles ne sont pas touchées."));
                         ui.end_row();
                         ui.label(tr("Dossier de travail"));
                         ui.horizontal(|ui| {
@@ -3082,6 +3232,34 @@ impl BraiseApp {
         }
     }
 
+    fn instructions_section(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new(tr("Instructions personnalisées")).strong().color(pal().accent));
+        ui.label(
+            RichText::new(tr("Consignes que Braise suit dans toutes les conversations, dans les deux onglets, dès ton prochain message. Pour un seul projet, utilise plutôt BRAISE.md (/init)."))
+                .color(pal().weak),
+        );
+        ui.add(
+            TextEdit::multiline(&mut self.settings.custom_instructions)
+                .id_salt("custom_instructions")
+                .hint_text(tr("Exemple :\n- Réponds en français, sans jargon.\n- Commente le code en français.\n- N'ajoute jamais de dépendance sans me demander."))
+                .char_limit(agent::CUSTOM_MAX)
+                .desired_rows(4)
+                .desired_width(f32::INFINITY),
+        );
+        let n = self.settings.custom_instructions.chars().count();
+        if n > 0 {
+            ui.label(
+                RichText::new(
+                    tr("{n} / {max} caractères. Court, c'est mieux : ce texte occupe la mémoire du modèle à chaque message.")
+                        .replace("{n}", &n.to_string())
+                        .replace("{max}", &agent::CUSTOM_MAX.to_string()),
+                )
+                .color(pal().weak)
+                .small(),
+            );
+        }
+    }
+
     fn memory_section(&mut self, ui: &mut egui::Ui) {
         ui.label(RichText::new(tr("Mémoire personnelle")).strong().color(pal().accent));
         let mem = tools::memory();
@@ -3331,7 +3509,13 @@ impl BraiseApp {
             }
         });
         ui.add_space(4.0);
-        ui.label(RichText::new(tr("ou télécharger depuis Hugging Face :")).color(pal().weak));
+        ui.horizontal(|ui| {
+            if ui.button(RichText::new(tr("Catalogue de modèles")).strong()).clicked() {
+                self.catalog.open = true;
+            }
+            ui.label(RichText::new(tr("conseils selon ton PC, recherche, modèles installés")).color(pal().weak).small());
+        });
+        egui::CollapsingHeader::new(tr("Télécharger un fichier précis")).id_salt("manual_download").show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(tr("Dépôt"));
             ui.add(TextEdit::singleline(&mut self.settings.hf_repo).desired_width(260.0));
@@ -3370,15 +3554,9 @@ impl BraiseApp {
             }
         });
         ui.label(
-            RichText::new(i18n::pick(
-                "Pour une carte 20 Go (RX 7900 XT) : UD-Q4_K_M (16,6 Go) tient entièrement en VRAM. \
-                 Le téléchargement reprend où il s'est arrêté si tu l'interromps.",
-                "For a 20 GB card (RX 7900 XT): UD-Q4_K_M (16.6 GB) fits entirely in VRAM. \
-                 The download resumes where it stopped if you interrupt it.",
-            ))
-            .color(pal().weak)
-            .small(),
+            RichText::new(tr("Le téléchargement reprend où il s'est arrêté si tu l'interromps.")).color(pal().weak).small(),
         );
+        });
 
         // Vision
         ui.add_space(6.0);
@@ -3488,8 +3666,20 @@ impl BraiseApp {
             });
             ui.end_row();
             ui.label(tr("Couches sur le GPU"));
-            ui.add(egui::DragValue::new(&mut self.settings.gpu_layers).range(0..=999))
-                .on_hover_text(tr("999 = tout sur la carte graphique. Baisse si la VRAM manque."));
+            ui.horizontal(|ui| {
+                let mut auto = self.settings.gpu_layers < 0;
+                if ui
+                    .checkbox(&mut auto, tr("Automatique"))
+                    .on_hover_text(tr("llama.cpp met ce qu'il peut sur la carte graphique et le reste en mémoire vive."))
+                    .changed()
+                {
+                    self.settings.gpu_layers = if auto { -1 } else { 999 };
+                }
+                if !auto {
+                    ui.add(egui::DragValue::new(&mut self.settings.gpu_layers).range(0..=999))
+                        .on_hover_text(tr("999 = tout sur la carte graphique. Baisse si la VRAM manque."));
+                }
+            });
             ui.end_row();
             ui.label("");
             ui.checkbox(&mut self.settings.autostart, tr("Démarrer le moteur à l'ouverture de Braise"));
@@ -3720,6 +3910,9 @@ impl eframe::App for BraiseApp {
         if self.show_settings {
             self.settings_window(&ctx);
         }
+        self.catalog_window(&ctx);
+        let running = self.running();
+        trace::window(&ctx, &mut self.show_trace, &self.trace, running);
         self.confirm_delete_window(&ctx);
         if hovering {
             // indication visuelle pendant qu'on glisse des fichiers
@@ -4049,6 +4242,7 @@ mod tests {
                 ChatMessage::Assistant {
                     content: String::new(),
                     tool_calls: vec![llm::ToolCall { id: "c1".into(), name: "read_file".into(), arguments: "{\"path\":\"a\"}".into() }],
+                    reasoning: String::new(),
                 },
                 ChatMessage::Tool { call_id: "c1".into(), content: "contenu".into() },
             ],

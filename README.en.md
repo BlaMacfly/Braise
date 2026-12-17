@@ -18,11 +18,15 @@ A **100% local AI assistant** for Windows and Linux, written in Rust (egui). Bra
 - **Chat tab**: free conversation with the model (no access to your files).
 - **Coding tab**: a coding agent that reads, searches and edits your project and runs PowerShell commands. It asks for your approval before each change.
 - **Voice mode** (🎤): you talk, Braise answers out loud, like ChatGPT's voice mode. Everything stays local.
+- **Model catalog**: Braise detects your graphics card, memory and disk, then recommends models that suit your PC and the version to pick. One click on *Install* downloads everything (engine included) and sets the context size. You can also search GGUF models on Hugging Face, with a dot telling whether each one fits your machine, and manage installed models.
+- **Loop protection**: Braise spots a model that repeats the same actions without learning anything, or whose thinking repeats endlessly. It warns the model, asks for another approach, then stops the task cleanly with a report; "continue" resumes it. Useful repetitions (running the tests again after a fix, reading ten files in a row) are left alone. Step and tool-call limits are adjustable.
+- **Diagnostics** (bottom right): every step of the last task with its duration, the tool and its arguments, the result, repetitions, tokens and why it stopped. Logs stay on your PC, in `%LOCALAPPDATA%\Braise\journaux`.
 - **Saved conversations**: the side panel (💬 button) keeps all your conversations, one list per tab. Click to resume one; right-click to rename or delete it.
 - **Context gauge**: the "Mémoire" gauge shows how much of the model's context is used (real numbers from the server) and the speed in tokens/s. Around 65%, Braise shortens old tool outputs, then automatically summarizes the start of the conversation, so long sessions do not crash.
 - **Images (vision)**: drop a screenshot or a photo into the window, or paste it with Ctrl+V, and Braise analyzes it.
 - **Attachments**: drop text files, code or logs into the window, or use 📎 *Joindre*.
 - **Undo changes**: after an answer that modified files, a box offers *Annuler ces modifications*. Files go back to their exact previous state, and created files are removed. Effects of commands that were run are not undone.
+- **Custom instructions**: Settings → *Custom instructions*. Write your own rules (tone, language, coding habits) and Braise follows them in every conversation, in both tabs. For a single project use `BRAISE.md`, which takes precedence if they conflict.
 - **Personal memory**: say "remember that…" and Braise remembers it in every conversation (`%APPDATA%\Braise\memoire.md`, editable).
 - **Semantic code search** (Coding tab): finds relevant code even without knowing exact names, using a small local embedding model (Nomic 139 MB or Qwen3 610 MB) and an auto-updated project index.
 - **Plan mode for big tasks** (🗺 *Plan* button, Coding tab):
@@ -32,7 +36,7 @@ A **100% local AI assistant** for Windows and Linux, written in Rust (egui). Bra
   4. The main conversation only gets the final report. If a step fails, the plan stops; fix it, then **▶ Reprendre** skips the steps already done.
 - **Autonomous mode** (🔁 *Autonome* button, Coding tab): Braise codes **without stopping** until the task is done.
   1. **Clarification first**: at the start, it asks **all** its questions at once (goals, scope, technical choices), each with a suggested answer. You answer in a card, or click *Laisse-le décider* (let it decide).
-  2. **Continuous work**: after that it never asks anything again. No step limit, no approval needed. It keeps a task list and goes on until the list is finished. With 🗺 Plan, the plan runs by itself and a failed step gets a second try.
+  2. **Continuous work**: after that it never asks anything again. No approval needed, and a very high step limit (2,000, adjustable). It keeps a task list and goes on until the list is finished. With 🗺 Plan, the plan runs by itself and a failed step gets a second try.
   3. **Resilience**: if the model server drops, Braise waits and retries, restarting the engine if needed. When the context is full, it summarizes the conversation and continues. The PC does not go to sleep while it works.
   4. **Safety guards**: writes outside the project folder and dangerous commands (mass deletion, disk formatting, `git push --force`, downloaded scripts piped to a shell…) are **refused automatically**. At the end, *Annuler ces modifications* (undo) restores everything if needed.
 - **Message queue**: while Braise works, type your next request and press Enter. Queued messages are sent one after another when it finishes.
@@ -72,9 +76,9 @@ A **100% local AI assistant** for Windows and Linux, written in Rust (egui). Bra
 
 1. Download `Braise-vX.Y.Z-windows-x64.zip` from the [latest release](https://github.com/BlaMacfly/Braise/releases/latest), unzip it and run `Braise.exe`.
    Windows SmartScreen may warn you because the executable is not signed: click *More info*, then *Run anyway*.
-2. On first launch, the **Moteur & réglages** (Engine & settings) window opens:
+2. On first launch, the **model catalog** opens: click *Install* under the recommended model and Braise does the rest (llama.cpp engine, model, settings). To choose everything yourself, open **Engine & settings**:
    1. **llama.cpp engine** → *Installer* (about 50 MB, Vulkan build: works with AMD, NVIDIA and Intel GPUs).
-   2. **Model** → *Télécharger* a GGUF model. The default is `Inkling-2-Mini-UD-Q4_K_M.gguf` (16.6 GB, fits entirely in 20 GB of VRAM). Downloads resume where they stopped. You can also pick a `.gguf` already on your PC: Braise detects LM Studio models.
+   2. **Model** → *Model catalog*, or *Download a specific file* from Hugging Face. Downloads resume where they stopped. You can also pick a `.gguf` already on your PC: Braise detects LM Studio models.
    3. The engine starts by itself. The green dot at the top right means it is ready. On later launches, it restarts automatically.
 3. Optional: *Installer Braise sur ce PC* (in the settings) copies Braise to `%LOCALAPPDATA%\Programs\Braise` and adds it to the Start menu, with an optional desktop shortcut.
 
@@ -91,7 +95,7 @@ Built on Ubuntu 22.04: works on most recent distributions (glibc 2.35 or newer).
 
 Prefer to keep LM Studio or Ollama? Choose **Serveur externe** (external server) in the settings: Braise works with any OpenAI-compatible server.
 
-**Recommended hardware**: a GPU with 16 to 20 GB of VRAM for Inkling-2-Mini in Q4. Pick a smaller model for a more modest GPU.
+**Recommended hardware**: a GPU with 16 to 20 GB of VRAM for Inkling-2-Mini in Q4. For a more modest PC, the catalog suggests smaller models.
 
 Files: the engine, models and voices go to `%LOCALAPPDATA%\Braise\`; settings to `%APPDATA%\Braise\settings.json`; conversations to `%APPDATA%\Braise\conversations\`.
 
@@ -148,6 +152,10 @@ Code layout:
 
 - `src/app.rs`: user interface (tabs, conversation, approvals, voice mode, settings)
 - `src/agent.rs`: agent loop, Plan mode and sub-sessions, verification, review, prompts
+- `src/guard.rs`: loop detection
+- `src/trace.rs`: task log and Diagnostics window
+- `src/hardware.rs`: hardware detection, what fits in memory
+- `src/catalog.rs` + `catalog/`: model catalog and recommended list
 - `src/engine.rs`: built-in engine (downloads llama.cpp and models, runs `llama-server`)
 - `src/llm.rs`: streaming OpenAI-compatible client
 - `src/tools.rs`: tools (files, commands, web), undo, repository map

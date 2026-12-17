@@ -14,11 +14,15 @@ Assistant IA **100 % local** pour Windows et Linux, écrit en Rust (egui). Il fa
 - **Onglet Chat** : discussion libre avec le modèle (sans accès à tes fichiers).
 - **Onglet Codage** : agent de code qui lit, cherche et modifie ton projet et lance des commandes PowerShell, avec ton accord à chaque modification.
 - **Mode vocal** (🎤) : tu parles, Braise répond à voix haute, comme le mode vocal de ChatGPT. Tout reste local.
+- **Catalogue de modèles** : Braise détecte ta carte graphique, ta mémoire et ton disque, puis conseille les modèles adaptés à ton PC et la version à prendre. Un clic sur *Installer* télécharge tout (moteur compris) et règle le contexte. Tu peux aussi chercher parmi les modèles GGUF de Hugging Face, avec une pastille qui dit si chacun tient sur ta machine, et gérer les modèles déjà installés.
+- **Garde-fous contre les boucles** : Braise repère un modèle qui refait les mêmes actions sans rien apprendre, ou dont la réflexion se répète sans fin. Il l'avertit, lui demande de changer d'approche, puis arrête proprement la tâche avec un bilan ; « continue » la reprend. Les répétitions utiles (relancer les tests après une correction, lire dix fichiers de suite) ne sont pas touchées. Limites d'étapes et d'appels d'outils réglables.
+- **Diagnostic** (en bas à droite) : chaque étape de la dernière tâche avec sa durée, l'outil et ses arguments, le résultat, les répétitions, les tokens et la raison de l'arrêt. Les journaux restent sur ton PC, dans `%LOCALAPPDATA%\Braise\journaux`.
 - **Conversations sauvegardées** : la liste à gauche (bouton 💬 pour l'afficher ou la masquer) garde toutes tes discussions, une liste par onglet. Clique pour en reprendre une. Clic droit pour la renommer ou la supprimer. Tout est enregistré automatiquement dans `%APPDATA%\Braise\conversations\`.
 - **Mémoire du modèle** : la jauge « Mémoire » en bas à droite montre la place occupée dans le contexte, d'après les chiffres réels du serveur, ainsi que la vitesse en tokens/s. Vers 65 %, Braise raccourcit les anciennes sorties d'outils, puis résume automatiquement le début de la conversation, pour que les longues sessions ne plantent pas.
 - **Images (vision)** : glisse une capture d'écran ou une photo dans la fenêtre, colle-la avec Ctrl+V (ou le bouton 🖼 Coller), et Braise l'analyse. Pour l'activer : Moteur & réglages → 2. Modèle → *Télécharger la vision* (610 Mo, fichier `mmproj`).
 - **Fichiers joints** : glisse des fichiers texte, de code ou des logs dans la fenêtre, ou utilise 📎 Joindre. Leur contenu est envoyé avec ton message (300 Ko max par fichier).
 - **Annuler les modifications** : après une réponse qui a modifié des fichiers, un encadré « ✏ fichiers modifiés » propose *↶ Annuler ces modifications*. Les fichiers reviennent exactement à leur état d'avant, et les fichiers créés sont supprimés. Les effets des commandes lancées ne sont pas annulés.
+- **Instructions personnalisées** : Réglages → *Instructions personnalisées*. Écris tes consignes (ton, langue, habitudes de code) : Braise les suit dans toutes les conversations, dans les deux onglets. Pour un seul projet, utilise `BRAISE.md`, qui prime en cas de conflit.
 - **Mémoire personnelle** : dis « retiens que… » et Braise s'en souvient dans toutes les conversations. Les faits sont rangés dans `%APPDATA%\Braise\memoire.md`, modifiable depuis les réglages.
 - **Recherche par le sens** (onglet Codage) : Braise retrouve le code pertinent même sans connaître les noms exacts (« où sont validées les sessions ? »). Il utilise un petit modèle d'embeddings local (Nomic, 139 Mo, ou Qwen3, 610 Mo) et un index du projet mis à jour automatiquement.
 - **Mode Plan pour les grosses tâches** (bouton 🗺 Plan, onglet Codage) :
@@ -28,7 +32,7 @@ Assistant IA **100 % local** pour Windows et Linux, écrit en Rust (egui). Il fa
   4. À la fin, la conversation principale reçoit seulement le bilan. Si une étape échoue, le plan s'arrête ; tu corriges, puis **▶ Reprendre** saute les étapes déjà faites.
 - **Mode Autonome** (bouton 🔁 Autonome, onglet Codage) : Braise code **sans s'arrêter** jusqu'à ce que la tâche soit finie.
   1. **Cadrage** : au début, il pose **toutes** ses questions en une fois (objectifs, périmètre, choix techniques), chacune avec une réponse proposée. Tu réponds dans une carte, ou tu cliques sur *Laisse-le décider*.
-  2. **Travail en continu** : ensuite, il ne demande plus rien. Pas de limite d'étapes, aucune validation à donner. Il tient une liste de tâches et repart tant qu'elle n'est pas terminée. Avec 🗺 Plan, le plan s'exécute tout seul, et une étape ratée a droit à un second essai.
+  2. **Travail en continu** : ensuite, il ne demande plus rien. Aucune validation à donner, et une limite très haute (2 000 étapes, réglable). Il tient une liste de tâches et repart tant qu'elle n'est pas terminée. Avec 🗺 Plan, le plan s'exécute tout seul, et une étape ratée a droit à un second essai.
   3. **Robustesse** : si le serveur du modèle coupe, Braise attend puis réessaie, et relance le moteur au besoin. Quand la mémoire est pleine, il résume la conversation et repart. Le PC ne se met pas en veille pendant le travail.
   4. **Garde-fous** : les écritures hors du dossier du projet et les commandes dangereuses (suppressions massives, formatage, `git push --force`, scripts téléchargés et exécutés…) sont **refusées d'office**. À la fin, *Annuler ces modifications* remet tout en place si besoin.
 - **File d'attente** : pendant que Braise travaille, tape la suite et appuie sur Entrée. Tes messages sont envoyés l'un après l'autre dès qu'il a fini.
@@ -69,10 +73,12 @@ Assistant IA **100 % local** pour Windows et Linux, écrit en Rust (egui). Il fa
 
 Télécharge `Braise-vX.Y.Z-windows-x64.zip` depuis la [dernière release](https://github.com/BlaMacfly/Braise/releases/latest), décompresse-le et lance `Braise.exe`. Windows SmartScreen peut afficher un avertissement, car l'exécutable n'est pas signé : clique sur *Informations complémentaires*, puis *Exécuter quand même*.
 
-Au premier lancement, la fenêtre **Moteur & réglages** s'ouvre :
+Au premier lancement, le **catalogue de modèles** s'ouvre : clique sur *Installer* sous le modèle conseillé, Braise s'occupe du reste (moteur llama.cpp, modèle, réglages).
+
+Tu préfères tout choisir toi-même ? Ouvre **Moteur & réglages** :
 
 1. **Moteur llama.cpp** → *Installer* (≈ 50 Mo, version Vulkan, compatible avec les cartes AMD, NVIDIA et Intel).
-2. **Modèle** → *Télécharger* `Inkling-2-Mini-UD-Q4_K_M.gguf` (16,6 Go, tient entièrement dans les 20 Go de VRAM). Le téléchargement reprend là où il s'est arrêté si tu l'interromps. Tu peux aussi choisir un `.gguf` déjà présent sur ton PC : Braise détecte les modèles de LM Studio.
+2. **Modèle** → *Catalogue de modèles*, ou *Télécharger un fichier précis* depuis Hugging Face. Le téléchargement reprend là où il s'est arrêté si tu l'interromps. Tu peux aussi choisir un `.gguf` déjà présent sur ton PC : Braise détecte les modèles de LM Studio.
 3. Le moteur démarre tout seul. Le point vert en haut à droite indique que c'est prêt. Aux lancements suivants, il redémarre automatiquement.
 
 **Installer Braise sur le PC** : Moteur & réglages → Installation et mises à jour → *Installer Braise sur ce PC*. Braise est copié dans `%LOCALAPPDATA%\Programs\Braise` et ajouté au menu Démarrer, avec un raccourci sur le Bureau en option.
@@ -159,6 +165,10 @@ Il faut Rust (stable) et la chaîne de compilation MSVC.
 - `src/engine.rs` : moteur intégré (téléchargement de llama.cpp et des modèles, lancement de `llama-server`)
 - `src/voice.rs` : micro, détection de parole, whisper.cpp, Piper, découpage en phrases
 - `src/agent.rs` : boucle agent et prompts
+- `src/guard.rs` : détection des boucles
+- `src/trace.rs` : journal et fenêtre Diagnostic
+- `src/hardware.rs` : détection du matériel, calcul de ce qui tient en mémoire
+- `src/catalog.rs` + `catalog/` : catalogue de modèles et liste conseillée
 - `src/llm.rs` : client OpenAI-compatible en streaming
 - `src/tools.rs` : outils (fichiers, commandes, web)
 - `src/web.rs` : recherche DuckDuckGo et lecture de pages (HTML → texte)
@@ -172,7 +182,7 @@ Il faut Rust (stable) et la chaîne de compilation MSVC.
 - `src/diag.rs` : « Tester mon installation »
 - `src/update.rs` : mises à jour GitHub et installation (raccourcis)
 - `src/icon.rs` + `build.rs` : icône dessinée par le code
-- `cargo test` : 49 tests (boucle agent, mode Plan et sous-sessions, vérification automatique, compaction, sauvegarde, annulation, points de sauvegarde Git, outils, voix, web, recherche sémantique, traductions…). `cargo test -- --ignored` lance en plus une vraie recherche web.
+- `cargo test` : 77 tests (boucle agent, détection des boucles, catalogue, mode Plan et sous-sessions, vérification automatique, compaction, sauvegarde, annulation, points de sauvegarde Git, outils, voix, web, recherche sémantique, traductions…). `cargo test -- --ignored` lance en plus une vraie recherche web.
 
 ## Signature du code (Code signing policy)
 

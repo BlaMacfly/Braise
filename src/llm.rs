@@ -26,8 +26,22 @@ pub struct Usage {
     pub tokens_per_sec: Option<f64>,
 }
 
+/// Pourquoi la réponse s'est arrêtée.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Finish {
+    #[default]
+    Stop,
+    /// Coupée : plus de place dans le contexte (ou limite du serveur)
+    Length,
+    /// Interrompue par Braise : le modèle répétait sans fin le même passage
+    Repetition,
+}
+
 pub struct ChatResult {
     pub content: String,
+    /// Réflexion du modèle : à lui renvoyer aux tours suivants
+    pub reasoning: String,
+    pub finish: Finish,
     pub calls: Vec<ToolCall>,
     pub usage: Option<Usage>,
 }
@@ -38,8 +52,8 @@ pub fn estimate_tokens(messages: &[ChatMessage]) -> u64 {
         .iter()
         .map(|m| match m {
             ChatMessage::System(c) | ChatMessage::User(c) => c.len(),
-            ChatMessage::Assistant { content, tool_calls } => {
-                content.len() + tool_calls.iter().map(|t| t.name.len() + t.arguments.len() + 20).sum::<usize>()
+            ChatMessage::Assistant { content, tool_calls, reasoning } => {
+                content.len() + reasoning.len() + tool_calls.iter().map(|t| t.name.len() + t.arguments.len() + 20).sum::<usize>()
             }
             ChatMessage::Tool { content, .. } => content.len(),
             // une image compte pour ≈ 800 tokens, pas pour la taille de son base64
@@ -61,6 +75,10 @@ pub enum ChatMessage {
     Assistant {
         content: String,
         tool_calls: Vec<ToolCall>,
+        /// Réflexion qui a mené à cette réponse. Sans elle, le modèle relit un historique où il agit
+        /// sans jamais réfléchir, et finit par l'imiter : appels répétés à l'identique.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        reasoning: String,
     },
     Tool {
         call_id: String,
@@ -92,8 +110,13 @@ impl ChatMessage {
             ChatMessage::Assistant {
                 content,
                 tool_calls,
+                reasoning,
             } => {
                 let mut v = json!({"role": "assistant", "content": content});
+                if !reasoning.is_empty() {
+                    // champ standard de llama.cpp ; le gabarit du modèle décide de ce qu'il en fait
+                    v["reasoning_content"] = json!(reasoning);
+                }
                 if !tool_calls.is_empty() {
                     v["tool_calls"] = tool_calls
                         .iter()
@@ -127,6 +150,8 @@ pub struct Client {
     model: String,
     api_key: String,
     temperature: f32,
+    /// Interrompre une réponse qui se répète sans fin
+    guard: bool,
 }
 
 impl Client {
@@ -142,7 +167,18 @@ impl Client {
             model: model.trim().to_string(),
             api_key: api_key.trim().to_string(),
             temperature,
+            guard: true,
         }
+    }
+
+    pub fn with_guard(mut self, on: bool) -> Self {
+        self.guard = on;
+        self
+    }
+
+    /// Même client, un peu moins prévisible : aide à sortir d'une répétition.
+    pub fn warmer(&self) -> Self {
+        Self { temperature: (self.temperature + 0.4).min(1.2), ..self.clone() }
     }
 
     fn url(&self, path: &str) -> String {
@@ -201,15 +237,29 @@ impl Client {
             body["model"] = json!(self.model);
         }
 
-        let resp = self
-            .auth(self.http.post(self.url("chat/completions")).json(&body))
-            .send()
-            .map_err(|e| {
+        let post = |body: &Value| {
+            self.auth(self.http.post(self.url("chat/completions")).json(body)).send().map_err(|e| {
                 format!(
                     "Impossible de joindre le serveur du modèle ({}). Est-il lancé ?\n{e}",
                     self.base_url
                 )
-            })?;
+            })
+        };
+        let mut resp = post(&body)?;
+        // Serveur strict qui ne connaît pas le champ de réflexion : on réessaie sans
+        if matches!(resp.status().as_u16(), 400 | 422) {
+            let st = resp.status();
+            let t = resp.text().unwrap_or_default();
+            if !t.contains("reasoning_content") {
+                return Err(format!("Erreur du serveur ({st}) : {t}"));
+            }
+            for m in body["messages"].as_array_mut().into_iter().flatten() {
+                if let Some(o) = m.as_object_mut() {
+                    o.remove("reasoning_content");
+                }
+            }
+            resp = post(&body)?;
+        }
         if !resp.status().is_success() {
             let st = resp.status();
             let t = resp.text().unwrap_or_default();
@@ -220,6 +270,10 @@ impl Client {
         let mut content = String::new();
         let mut calls: Vec<ToolCall> = Vec::new();
         let mut usage: Option<Usage> = None;
+        let mut reasoning = String::new();
+        let mut finish = Finish::Stop;
+        // prochaine taille à laquelle chercher une répétition (texte, réflexion, arguments)
+        let mut check = [4_000usize, 3_000, 12_000];
 
         for line in reader.lines() {
             if stop.load(Ordering::Relaxed) {
@@ -255,6 +309,9 @@ impl Client {
                     us.prompt_tokens = t["prompt_n"].as_u64().unwrap_or(0) + cached;
                 }
             }
+            if v["choices"][0]["finish_reason"].as_str() == Some("length") {
+                finish = Finish::Length;
+            }
             let Some(delta) = v["choices"][0].get("delta") else {
                 continue;
             };
@@ -268,7 +325,9 @@ impl Client {
             for key in ["reasoning_content", "reasoning"] {
                 if let Some(t) = delta[key].as_str() {
                     if !t.is_empty() {
+                        reasoning.push_str(t);
                         on(StreamEvent::Reasoning(t));
+                        break; // certains serveurs envoient les deux champs avec le même texte
                     }
                 }
             }
@@ -301,6 +360,21 @@ impl Client {
                     }
                 }
             }
+            if self.guard {
+                let args = calls.last().map(|c| c.arguments.as_str()).unwrap_or("");
+                let parts = [(content.as_str(), 4_000, true), (reasoning.as_str(), 3_000, false), (args, 12_000, true)];
+                for (next, (text, min, digits)) in check.iter_mut().zip(parts) {
+                    if text.len() >= *next {
+                        *next = text.len() + 1_000;
+                        if crate::guard::looping(text, min, digits) {
+                            finish = Finish::Repetition;
+                        }
+                    }
+                }
+                if finish == Finish::Repetition {
+                    break; // fermer la connexion arrête aussi le calcul côté serveur
+                }
+            }
         }
 
         calls.retain(|c| !c.name.is_empty());
@@ -309,7 +383,7 @@ impl Client {
                 c.id = format!("call_{}", CALL_COUNTER.fetch_add(1, Ordering::Relaxed));
             }
         }
-        Ok(ChatResult { content, calls, usage })
+        Ok(ChatResult { content, reasoning, finish, calls, usage })
     }
 
     /// Réponse complète sans outils (utilisée pour résumer la conversation).

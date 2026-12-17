@@ -9,6 +9,12 @@ pub struct Settings {
     pub api_key: String,
     pub temperature: f32,
     pub max_steps: u32,
+    /// Itérations par tâche en mode autonome
+    pub auto_max_steps: u32,
+    /// Appels d'outils par tâche (0 = sans limite)
+    pub max_tool_calls: u32,
+    /// Détecter les boucles (appels répétés, réflexion sans fin)
+    pub loop_guard: bool,
     pub working_dir: String,
     pub auto_approve: bool,
     /// true = Braise lance lui-même llama.cpp ; false = serveur externe (LM Studio, Ollama…)
@@ -68,6 +74,8 @@ pub struct Settings {
     pub lang: String,
     /// Panneau de droite (Modifications / Fichiers / Terminal / Problèmes) affiché
     pub show_workspace: bool,
+    /// Consignes de l'utilisateur, ajoutées aux instructions du modèle dans les deux onglets
+    pub custom_instructions: String,
 }
 
 impl Default for Settings {
@@ -77,7 +85,10 @@ impl Default for Settings {
             model: "inkling-2-mini".into(),
             api_key: String::new(),
             temperature: 0.6,
-            max_steps: 60,
+            max_steps: 150,
+            auto_max_steps: 2_000,
+            max_tool_calls: 1_000,
+            loop_guard: true,
             working_dir: std::env::current_dir()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
@@ -117,6 +128,7 @@ impl Default for Settings {
             notify: true,
             lang: "auto".into(),
             show_workspace: false,
+            custom_instructions: String::new(),
         }
     }
 }
