@@ -20,7 +20,10 @@ Assistant IA **100 % local** pour Windows et Linux, écrit en Rust (egui). Il fa
 - **Conversations sauvegardées** : la liste à gauche (bouton 💬 pour l'afficher ou la masquer) garde toutes tes discussions, une liste par onglet. Clique pour en reprendre une. Clic droit pour la renommer ou la supprimer. Tout est enregistré automatiquement dans `%APPDATA%\Braise\conversations\`.
 - **Mémoire du modèle** : la jauge « Mémoire » en bas à droite montre la place occupée dans le contexte, d'après les chiffres réels du serveur, ainsi que la vitesse en tokens/s. Vers 65 %, Braise raccourcit les anciennes sorties d'outils, puis résume automatiquement le début de la conversation, pour que les longues sessions ne plantent pas.
 - **Images (vision)** : glisse une capture d'écran ou une photo dans la fenêtre, colle-la avec Ctrl+V (ou le bouton 🖼 Coller), et Braise l'analyse. Pour l'activer : Moteur & réglages → 2. Modèle → *Télécharger la vision* (610 Mo, fichier `mmproj`).
-- **Fichiers joints** : glisse des fichiers texte, de code ou des logs dans la fenêtre, ou utilise 📎 Joindre. Leur contenu est envoyé avec ton message (300 Ko max par fichier).
+- **Fichiers joints** : glisse des fichiers texte, de code, des logs, des **PDF, documents Word, Excel, PowerPoint ou OpenDocument** dans la fenêtre, ou utilise 📎 Joindre. Leur texte est lu sur ton PC et envoyé avec ton message. Un fichier trop long pour la mémoire du modèle est coupé, avec le pourcentage joint affiché. Dans l'onglet Codage, le modèle sait aussi ouvrir lui-même ces documents. Un PDF scanné n'a pas de texte : colle plutôt des captures de ses pages.
+- **Revenir à un message** (↶ sur chacun de tes messages, ↻ sous la dernière réponse) : modifie un message puis relance, ou relance-le tel quel. La suite de la conversation est effacée, ou gardée si tu choisis de continuer dans une copie. Dans l'onglet Codage, Braise peut aussi remettre les fichiers du projet comme ils étaient avant ce message.
+- **Fichiers protégés** : `.env`, clés (`*.pem`, `*.key`, `.ssh`…) et autres fichiers de secrets ne sont ni lus, ni cherchés, ni indexés. En mode Autonome, les commandes qui les nomment sont refusées ; sinon, la carte d'autorisation te prévient. Les valeurs des `.env` du projet sont masquées dans la sortie des commandes. Réglages → *Fichiers protégés* pour ajouter des motifs, ou un fichier `.braiseignore` dans le projet.
+- **`AGENTS.md` et skills** : Braise lit les consignes `AGENTS.md` (ou `CLAUDE.md`) du projet, comme Codex, Claude Code ou Cursor. Un **skill** est un savoir-faire réutilisable : un dossier avec un fichier `SKILL.md` (nom, description, puis les instructions). Braise lit ceux du projet (`.braise/skills`, `.agents/skills`, `.claude/skills`) et ceux de ton PC (`%APPDATA%\Braise\skills`, `~/.agents/skills`, `~/.claude/skills`). Le modèle ouvre un skill quand la tâche s'y prête ; tu peux aussi taper `/nom-du-skill`. Réglages → *Skills et AGENTS.md* pour les voir et les désactiver.
 - **Annuler les modifications** : après une réponse qui a modifié des fichiers, un encadré « ✏ fichiers modifiés » propose *↶ Annuler ces modifications*. Les fichiers reviennent exactement à leur état d'avant, et les fichiers créés sont supprimés. Les effets des commandes lancées ne sont pas annulés.
 - **Instructions personnalisées** : Réglages → *Instructions personnalisées*. Écris tes consignes (ton, langue, habitudes de code) : Braise les suit dans toutes les conversations, dans les deux onglets. Pour un seul projet, utilise `BRAISE.md`, qui prime en cas de conflit.
 - **Mémoire personnelle** : dis « retiens que… » et Braise s'en souvient dans toutes les conversations. Les faits sont rangés dans `%APPDATA%\Braise\memoire.md`, modifiable depuis les réglages.
@@ -132,12 +135,12 @@ Réglages : modèle de reconnaissance (Small conseillé, Large v3 Turbo plus pr�
 - **Dossier** (barre du haut) : le projet sur lequel Braise travaille.
 - **Entrée** envoie, **Maj+Entrée** passe à la ligne, **Échap** arrête.
 - Écrire un fichier, le modifier ou lancer une commande demande ton **autorisation** (aperçu du diff ou de la commande). Entrée pour autoriser, Échap pour refuser.
-- `/clear` nouvelle conversation, `/compact` résumer la conversation, `/init` créer `BRAISE.md`, `/help` aide (avec la liste de tes commandes personnalisées).
-- Un fichier **`BRAISE.md`** à la racine de ton projet est ajouté aux instructions du modèle.
+- `/clear` nouvelle conversation, `/compact` résumer la conversation, `/init` créer `BRAISE.md`, `/help` aide (avec la liste de tes commandes et de tes skills). Taper `/` affiche les suggestions.
+- Les fichiers **`AGENTS.md`** (ou `CLAUDE.md`) et **`BRAISE.md`** du projet sont ajoutés aux instructions du modèle. `BRAISE.md` prime en cas de conflit.
 
 | Outil | Rôle | Autorisation |
 |---|---|---|
-| `read_file` | lire un fichier | non |
+| `read_file` | lire un fichier (aussi PDF, Word, Excel, PowerPoint) | non |
 | `list_dir` | lister un dossier | non |
 | `find_files` | trouver des fichiers (glob) | non |
 | `search` | chercher par regex | non |
@@ -148,6 +151,7 @@ Réglages : modèle de reconnaissance (Small conseillé, Large v3 Turbo plus pr�
 | `fetch_url` | lire une page web en texte (aussi dans l'onglet Chat) | non |
 | `semantic_search` | chercher dans le projet par le sens | non |
 | `remember` | retenir un fait dans la mémoire personnelle (les deux onglets) | non |
+| `skill` | ouvrir un skill (savoir-faire) | non |
 
 ## Compiler depuis les sources
 
@@ -179,10 +183,14 @@ Il faut Rust (stable) et la chaîne de compilation MSVC.
 - `src/i18n.rs` : langue de l'interface (français / anglais)
 - `src/workspace.rs` : panneau Projet (modifications, fichiers, terminal, problèmes)
 - `src/git.rs` : points de sauvegarde, restauration, diff et commit
+- `src/docs.rs` : lecture des PDF, Word, Excel, PowerPoint et OpenDocument
+- `src/rewind.rs` : retour à un message
+- `src/secret.rs` : fichiers protégés et masquage des secrets
+- `src/skills.rs` : `AGENTS.md` et skills
 - `src/diag.rs` : « Tester mon installation »
 - `src/update.rs` : mises à jour GitHub et installation (raccourcis)
 - `src/icon.rs` + `build.rs` : icône dessinée par le code
-- `cargo test` : 77 tests (boucle agent, détection des boucles, catalogue, mode Plan et sous-sessions, vérification automatique, compaction, sauvegarde, annulation, points de sauvegarde Git, outils, voix, web, recherche sémantique, traductions…). `cargo test -- --ignored` lance en plus une vraie recherche web.
+- `cargo test` : 89 tests (boucle agent, détection des boucles, catalogue, mode Plan et sous-sessions, vérification automatique, compaction, sauvegarde, annulation, points de sauvegarde Git, outils, voix, web, recherche sémantique, documents, fichiers protégés, skills, retour à un message, traductions…). `cargo test -- --ignored` lance en plus une vraie recherche web.
 
 ## Signature du code (Code signing policy)
 

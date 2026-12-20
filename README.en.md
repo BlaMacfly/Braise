@@ -24,7 +24,10 @@ A **100% local AI assistant** for Windows and Linux, written in Rust (egui). Bra
 - **Saved conversations**: the side panel (💬 button) keeps all your conversations, one list per tab. Click to resume one; right-click to rename or delete it.
 - **Context gauge**: the "Mémoire" gauge shows how much of the model's context is used (real numbers from the server) and the speed in tokens/s. Around 65%, Braise shortens old tool outputs, then automatically summarizes the start of the conversation, so long sessions do not crash.
 - **Images (vision)**: drop a screenshot or a photo into the window, or paste it with Ctrl+V, and Braise analyzes it.
-- **Attachments**: drop text files, code or logs into the window, or use 📎 *Joindre*.
+- **Attachments**: drop text files, code, logs, **PDFs, Word, Excel, PowerPoint or OpenDocument files** into the window, or use 📎 *Attach*. Their text is read on your PC and sent with your message. A file too long for the model's memory is cut, and the attached percentage is shown. In the Coding tab, the model can also open these documents itself. A scanned PDF has no text: paste screenshots of its pages instead.
+- **Go back to a message** (↶ on each of your messages, ↻ under the last answer): edit a message and send it again, or run it again as is. The rest of the conversation is deleted, or kept if you choose to continue in a copy. In the Coding tab, Braise can also put the project files back as they were before that message.
+- **Protected files**: `.env`, keys (`*.pem`, `*.key`, `.ssh`…) and other secret files are not read, searched or indexed. In Autonomous mode, commands that name them are refused; otherwise the permission card warns you. Values from the project's `.env` files are masked in command output. Settings → *Protected files* to add patterns, or a `.braiseignore` file in the project.
+- **`AGENTS.md` and skills**: Braise reads the project's `AGENTS.md` (or `CLAUDE.md`) instructions, like Codex, Claude Code or Cursor. A **skill** is reusable know-how: a folder with a `SKILL.md` file (name, description, then the instructions). Braise reads the project's (`.braise/skills`, `.agents/skills`, `.claude/skills`) and your PC's (`%APPDATA%\Braise\skills`, `~/.agents/skills`, `~/.claude/skills`). The model opens a skill when the task calls for it; you can also type `/skill-name`. Settings → *Skills and AGENTS.md* to see and disable them.
 - **Undo changes**: after an answer that modified files, a box offers *Annuler ces modifications*. Files go back to their exact previous state, and created files are removed. Effects of commands that were run are not undone.
 - **Custom instructions**: Settings → *Custom instructions*. Write your own rules (tone, language, coding habits) and Braise follows them in every conversation, in both tabs. For a single project use `BRAISE.md`, which takes precedence if they conflict.
 - **Personal memory**: say "remember that…" and Braise remembers it in every conversation (`%APPDATA%\Braise\memoire.md`, editable).
@@ -121,12 +124,12 @@ Two listening modes: **automatic** (Braise detects when you speak) or **push-to-
 
 - Enter sends, Shift+Enter adds a line, Esc stops.
 - Writing or editing a file and running a command require your **approval** (with a preview of the diff or command).
-- Commands: `/clear` new conversation, `/compact` summarize, `/init` create `BRAISE.md`, `/help` help (also lists your custom commands).
-- A `BRAISE.md` file at the root of your project is added to the model's instructions.
+- Commands: `/clear` new conversation, `/compact` summarize, `/init` create `BRAISE.md`, `/help` help (also lists your commands and skills). Typing `/` shows suggestions.
+- The project's **`AGENTS.md`** (or `CLAUDE.md`) and **`BRAISE.md`** files are added to the model's instructions. `BRAISE.md` takes precedence if they conflict.
 
 | Tool | Purpose | Approval |
 |---|---|---|
-| `read_file` | read a file | no |
+| `read_file` | read a file (also PDF, Word, Excel, PowerPoint) | no |
 | `list_dir` | list a folder | no |
 | `find_files` | find files (glob) | no |
 | `search` | regex search | no |
@@ -137,6 +140,7 @@ Two listening modes: **automatic** (Braise detects when you speak) or **push-to-
 | `web_search` | DuckDuckGo search (also in the Chat tab) | no |
 | `fetch_url` | read a web page as text (also in the Chat tab) | no |
 | `remember` | save a fact to personal memory (both tabs) | no |
+| `skill` | open a skill (know-how) | no |
 
 ## Building from source
 
@@ -168,6 +172,10 @@ Code layout:
 - `src/i18n.rs`: interface language (English / French)
 - `src/workspace.rs`: Project panel (changes, files, terminal, problems)
 - `src/git.rs`: checkpoints, restore, diff and commit
+- `src/docs.rs`: reading PDF, Word, Excel, PowerPoint and OpenDocument
+- `src/rewind.rs`: going back to a message
+- `src/secret.rs`: protected files and secret masking
+- `src/skills.rs`: `AGENTS.md` and skills
 - `src/diag.rs`: "Test my setup"
 - `src/update.rs`: GitHub updates and installation
 - `src/icon.rs` + `build.rs`: icon drawn by code

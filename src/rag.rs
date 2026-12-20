@@ -290,8 +290,9 @@ fn indexable(p: &Path) -> bool {
 
 fn project_files(root: &Path) -> Vec<(String, PathBuf, u64, u64)> {
     let mut out = Vec::new();
+    let shield = crate::secret::Shield::new(root);
     for e in ignore::WalkBuilder::new(root).build().flatten() {
-        if !e.file_type().is_some_and(|t| t.is_file()) || !indexable(e.path()) {
+        if !e.file_type().is_some_and(|t| t.is_file()) || !indexable(e.path()) || shield.blocks_name(e.path()) {
             continue;
         }
         let Ok(md) = e.metadata() else { continue };
@@ -459,11 +460,15 @@ pub fn search(root: &Path, query: &str, k: usize) -> Result<String, String> {
 
     let mut out = format!("Résultats sémantiques pour « {query} » :\n\n");
     let mut shown: Vec<(String, u32, u32)> = Vec::new();
+    let shield = crate::secret::Shield::new(root);
     for (score, i) in scored {
         if shown.len() >= k {
             break;
         }
         let c = &idx.meta.chunks[i];
+        if shield.blocks_name(&root.join(&c.path)) {
+            continue; // indexé avant d'être protégé
+        }
         // éviter deux morceaux qui se chevauchent dans le même fichier
         if shown.iter().any(|(p, s, e)| *p == c.path && c.start <= *e && c.end >= *s) {
             continue;

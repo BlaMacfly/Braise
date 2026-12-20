@@ -76,6 +76,12 @@ pub struct Settings {
     pub show_workspace: bool,
     /// Consignes de l'utilisateur, ajoutées aux instructions du modèle dans les deux onglets
     pub custom_instructions: String,
+    /// Ne pas montrer au modèle le contenu des fichiers sensibles (.env, clés…)
+    pub protect_secrets: bool,
+    /// Motifs ajoutés par l'utilisateur, un par ligne (« ! » pour autoriser)
+    pub secret_patterns: String,
+    /// Skills désactivés
+    pub skills_disabled: Vec<String>,
 }
 
 impl Default for Settings {
@@ -129,6 +135,9 @@ impl Default for Settings {
             lang: "auto".into(),
             show_workspace: false,
             custom_instructions: String::new(),
+            protect_secrets: true,
+            secret_patterns: String::new(),
+            skills_disabled: Vec::new(),
         }
     }
 }

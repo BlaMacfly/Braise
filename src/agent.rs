@@ -4,7 +4,7 @@
 use crate::guard::{self, Guard, NOTE, Verdict};
 use crate::i18n::tr;
 use crate::llm::{ChatMessage, Client, Finish, StreamEvent, estimate_tokens};
-use crate::tools;
+use crate::{skills, tools};
 use crate::trace::{self, Kind, Step, Tracer};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -599,7 +599,7 @@ pub fn chat_system_prompt(web: bool, custom: &str) -> String {
          user's own computer. Today's date is {}. Answer clearly and concisely. Use Markdown when it helps \
          (lists, code blocks). Answer in the same language as the user (often French).{}",
         today(),
-        format!("{}{}{}", web_rules(web), memory_rules(), custom_rules(custom))
+        format!("{}{}{}{}", web_rules(web), memory_rules(), skills::prompt(None), custom_rules(custom))
     )
 }
 
@@ -628,8 +628,11 @@ pub fn system_prompt(cwd: &Path, web: bool, custom: &str) -> String {
     );
     p.push_str(&web_rules(web));
     p.push_str(&memory_rules());
+    p.push_str(&skills::prompt(Some(cwd)));
     p.push_str(&custom_rules(custom));
+    p.push_str(&skills::project_rules(cwd));
     if let Ok(extra) = std::fs::read_to_string(cwd.join("BRAISE.md")) {
+        // en dernier : propre à Braise, il prime sur AGENTS.md
         p.push_str("\n\n# Project instructions (BRAISE.md)\n");
         p.push_str(&extra);
     }
@@ -884,7 +887,7 @@ fn run(mut job: AgentJob, emit: &dyn Fn(AgentEvent)) {
 fn run_mode(job: &mut AgentJob, emit: &dyn Fn(AgentEvent)) {
     match std::mem::replace(&mut job.mode, Mode::Normal) {
         Mode::Normal => {
-            let mut defs = tools::definitions(job.tools, job.web, job.rag);
+            let mut defs = base_defs(job);
             if job.tools {
                 push_def(&mut defs, todo_write_def());
             }
@@ -895,7 +898,7 @@ fn run_mode(job: &mut AgentJob, emit: &dyn Fn(AgentEvent)) {
         }
         Mode::Plan => {
             // outils en lecture seule + plan_write
-            let mut defs = tools::definitions(job.tools, job.web, job.rag);
+            let mut defs = base_defs(job);
             if let Value::Array(a) = &mut defs {
                 a.retain(|t| {
                     let n = t["function"]["name"].as_str().unwrap_or("");
@@ -924,6 +927,20 @@ fn run_mode(job: &mut AgentJob, emit: &dyn Fn(AgentEvent)) {
     }
 }
 
+/// Outils de base de la tâche, avec `skill` quand il y en a à proposer.
+fn base_defs(job: &AgentJob) -> Value {
+    let mut defs = tools::definitions(job.tools, job.web, job.rag);
+    if skills::active(skill_dir(job)).iter().any(|s| !s.manual) {
+        push_def(&mut defs, tools::skill_definition());
+    }
+    defs
+}
+
+/// Dossier où chercher les skills du projet (aucun dans l'onglet Chat).
+fn skill_dir(job: &AgentJob) -> Option<&Path> {
+    job.tools.then_some(job.cwd.as_path())
+}
+
 fn push_def(defs: &mut Value, d: Value) {
     if let Value::Array(a) = defs {
         a.push(d);
@@ -940,7 +957,7 @@ fn run_plan(job: &mut AgentJob, goal: String, mut steps: Vec<PlanStep>, emit: &d
         },
         _ => String::new(),
     };
-    let mut defs = tools::definitions(true, job.web, job.rag);
+    let mut defs = base_defs(job);
     push_def(&mut defs, todo_write_def());
     push_def(&mut defs, step_done_def());
     let total = steps.len();
@@ -1446,6 +1463,10 @@ fn agent_steps(job: &mut AgentJob, defs: &Value, emit: &dyn Fn(AgentEvent), sub_
                         }
                     }
                 }
+                Ok(args) if call.name == "skill" => match skills::call(args["name"].as_str().unwrap_or(""), skill_dir(job)) {
+                    Ok(t) => (t, false),
+                    Err(e) => (e, true),
+                },
                 Ok(args) if call.name == "todo_write" => {
                     let items: Vec<TodoItem> = serde_json::from_value(args["items"].clone()).unwrap_or_default();
                     let n = items.len();
@@ -2408,6 +2429,36 @@ mod tests {
     }
 
     /// Rejoue une conversation enregistrée avec un vrai serveur, pour juger les garde-fous sur un vrai modèle :
+    /// Tâche réelle dans un dossier : BRAISE_TASK="…" BRAISE_CWD=dossier BRAISE_URL=… cargo test -- --ignored live_task --nocapture
+    #[test]
+    #[ignore]
+    fn live_task() {
+        let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} manquant"));
+        let cwd = PathBuf::from(var("BRAISE_CWD"));
+        crate::secret::configure(true, "");
+        let history = vec![ChatMessage::System(system_prompt(&cwd, false, "")), ChatMessage::User(var("BRAISE_TASK"))];
+        let mut job = job_with(&var("BRAISE_URL"), history, 32_768);
+        job.client = Client::new(&var("BRAISE_URL"), "test", "", 0.3);
+        job.cwd = cwd;
+        job.tools = true;
+        job.max_steps = 40;
+        job.auto_approve.store(true, Ordering::Relaxed);
+        let out = std::sync::Mutex::new(Vec::new());
+        run(job, &|e| match e {
+            AgentEvent::ToolStart { name, args, .. } => println!("OUTIL {name} {}", args.to_string().chars().take(160).collect::<String>()),
+            AgentEvent::ToolResult { output, is_error, .. } => {
+                println!("  -> {}{}", if is_error { "ERREUR " } else { "" }, output.replace('\n', " ").chars().take(200).collect::<String>())
+            }
+            AgentEvent::Finished { history } => *out.lock().unwrap() = history,
+            _ => {}
+        });
+        let h = out.into_inner().unwrap();
+        std::fs::write(std::env::temp_dir().join("braise_live_task.json"), serde_json::to_string_pretty(&h).unwrap()).unwrap();
+        if let Some(ChatMessage::Assistant { content, .. }) = h.last() {
+            println!("FIN {content}");
+        }
+    }
+
     /// BRAISE_REPLAY=conv.json BRAISE_URL=http://127.0.0.1:8080/v1 BRAISE_CWD=copie_du_projet BRAISE_KEEP=58 \
     /// cargo test -- --ignored live_replay --nocapture
     #[test]

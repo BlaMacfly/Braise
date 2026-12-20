@@ -1,6 +1,7 @@
 //! Outils que le modèle peut utiliser : lire, écrire, modifier, lister, chercher, exécuter.
 
 use crate::i18n::tr;
+use crate::secret::{self, Shield};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Read;
@@ -48,6 +49,17 @@ pub fn definitions(files: bool, web: bool, rag: bool) -> Value {
     // Outils des connecteurs MCP connectés
     all.extend(crate::mcp::tool_definitions());
     Value::Array(all)
+}
+
+/// Outil qui charge la marche à suivre d'un skill (proposé seulement s'il y en a).
+pub fn skill_definition() -> Value {
+    tool(
+        "skill",
+        "Load the instructions of one of the skills listed in your system prompt. Call it before starting work that matches a skill.",
+        json!({"type": "object", "properties": {
+            "name": {"type": "string", "description": "Name of the skill, exactly as listed"}
+        }, "required": ["name"]}),
+    )
 }
 
 /// Connecteurs MCP dont les outils passent sans demander (réglage « Autoriser sans demander »).
@@ -112,6 +124,11 @@ const DANGEROUS: &[&str] = &[
     "| sh", "|sh", "| bash", "|bash", "curl | ", "wget -o- |", "net user", "new-localuser", "schtasks /create",
 ];
 
+/// Fichier protégé nommé dans une commande (affiché aussi dans la demande d'autorisation).
+pub fn touches_secret(args: &Value, cwd: &Path) -> Option<String> {
+    Shield::new(cwd).in_command(s(args, "command"))
+}
+
 /// Action trop risquée pour être validée automatiquement (mode autonome / « Tout accepter ») ?
 /// Renvoie la raison, ou None si l'action peut passer.
 pub fn risky(name: &str, args: &Value, cwd: &Path) -> Option<String> {
@@ -124,7 +141,10 @@ pub fn risky(name: &str, args: &Value, cwd: &Path) -> Option<String> {
         "run_command" => {
             let c = s(args, "command").to_lowercase();
             let c = c.split_whitespace().collect::<Vec<_>>().join(" ");
-            DANGEROUS.iter().find(|d| c.contains(*d)).map(|d| format!("commande jugée dangereuse (« {} »)", d.trim()))
+            if let Some(d) = DANGEROUS.iter().find(|d| c.contains(*d)) {
+                return Some(format!("commande jugée dangereuse (« {} »)", d.trim()));
+            }
+            touches_secret(args, cwd).map(|f| format!("la commande touche un fichier protégé (« {f} »)"))
         }
         // Connecteur MCP : sans validation seulement s'il est marqué « de confiance »
         n if crate::mcp::is_mcp(n) && !mcp_trusted(n) => Some(format!(
@@ -429,7 +449,7 @@ fn web_definitions() -> Value {
 
 fn file_definitions() -> Value {
     json!([
-        tool("read_file", "Read a text file. Returns its lines prefixed with line numbers. Always read a file before editing it.",
+        tool("read_file", "Read a text file, or the text of a PDF, Word, Excel, PowerPoint or OpenDocument file. Returns its lines prefixed with line numbers. Always read a file before editing it.",
             json!({"type": "object", "properties": {
                 "path": {"type": "string", "description": "File path, relative to the working directory or absolute"},
                 "offset": {"type": "integer", "description": "1-based line number to start from (optional)"},
@@ -499,6 +519,7 @@ pub fn summary(name: &str, args: &Value) -> String {
         "plan_write" => tr("Plan enregistré").into(),
         "step_done" => tr("Étape terminée").into(),
         "ask_user" => tr("Questions de cadrage").into(),
+        "skill" => format!("Skill  {}", s(args, "name")),
         "semantic_search" => format!("{}  «{}»", tr("Recherche par le sens"), s(args, "query")),
         "run_command" => {
             let c = s(args, "command").lines().next().unwrap_or("");
@@ -572,6 +593,7 @@ fn req<'a>(args: &'a Value, k: &str) -> Result<&'a str, String> {
 
 pub fn execute(name: &str, args: &Value, cwd: &Path, stop: &AtomicBool, turn: u64) -> Result<String, String> {
     let out = match name {
+        "read_file" | "write_file" | "edit_file" if protected(name, args, cwd) => Err(secret::refusal(s(args, "path"))),
         "read_file" => read_file(args, cwd),
         "write_file" => {
             backup(turn, &resolve(cwd, s(args, "path")));
@@ -590,20 +612,51 @@ pub fn execute(name: &str, args: &Value, cwd: &Path, stop: &AtomicBool, turn: u6
         "list_dir" => list_dir(args, cwd),
         "find_files" => find_files(args, cwd, stop),
         "search" => search(args, cwd, stop),
-        "run_command" => run_command(args, cwd, stop),
+        "run_command" => run_command(args, cwd, stop).map(|o| Shield::new(cwd).mask(o)),
         "web_search" => crate::web::search(
             req(args, "query")?,
             args["max_results"].as_u64().unwrap_or(5).clamp(1, 10) as usize,
         ),
         "fetch_url" => crate::web::fetch(req(args, "url")?),
-        n if crate::mcp::is_mcp(n) => crate::mcp::call(n, args),
+        n if crate::mcp::is_mcp(n) => crate::mcp::call(n, args).map(|o| Shield::new(cwd).mask(o)),
         other => Err(format!("Outil inconnu : {other}")),
     }?;
     Ok(clip(out))
 }
 
+/// Fichier protégé ? Créer un fichier sensible qui n'existe pas encore reste permis.
+fn protected(name: &str, args: &Value, cwd: &Path) -> bool {
+    let p = resolve(cwd, s(args, "path"));
+    (name != "write_file" || p.exists()) && Shield::new(cwd).blocks(&p)
+}
+
+/// Dernier document converti : le modèle le lit souvent en plusieurs parties.
+static LAST_DOC: std::sync::Mutex<Option<(PathBuf, Option<std::time::SystemTime>, String)>> = std::sync::Mutex::new(None);
+
+fn doc_text(path: &Path) -> Result<String, String> {
+    let date = fs::metadata(path).and_then(|m| m.modified()).ok();
+    if let Some((p, d, t)) = LAST_DOC.lock().unwrap().as_ref() {
+        if p == path && *d == date {
+            return Ok(t.clone());
+        }
+    }
+    let t = crate::docs::extract(path).map_err(|e| format!("{} : {e}", path.display()))?;
+    *LAST_DOC.lock().unwrap() = Some((path.to_path_buf(), date, t.clone()));
+    Ok(t)
+}
+
 fn read_text(path: &Path) -> Result<String, String> {
     let bytes = fs::read(path).map_err(|e| format!("Lecture impossible de {} : {e}", path.display()))?;
+    // UTF-16 (fichiers créés par « > » dans Windows PowerShell)
+    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+        let big = bytes[0] == 0xFE;
+        let units: Vec<u16> =
+            bytes[2..].chunks_exact(2).map(|b| if big { u16::from_be_bytes([b[0], b[1]]) } else { u16::from_le_bytes([b[0], b[1]]) }).collect();
+        return Ok(String::from_utf16_lossy(&units));
+    }
+    if bytes.iter().take(8_000).any(|b| *b == 0) {
+        return Err(format!("{} est un fichier binaire, pas du texte.", path.display()));
+    }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -612,7 +665,7 @@ fn read_file(args: &Value, cwd: &Path) -> Result<String, String> {
     if path.is_dir() {
         return Err(format!("{} est un dossier, utilise list_dir", path.display()));
     }
-    let text = read_text(&path)?;
+    let text = if crate::docs::is_doc(&path) { doc_text(&path)? } else { read_text(&path)? };
     if text.is_empty() {
         return Ok("(fichier vide)".into());
     }
@@ -620,14 +673,21 @@ fn read_file(args: &Value, cwd: &Path) -> Result<String, String> {
     let limit = args["limit"].as_u64().unwrap_or(400).clamp(1, 1000) as usize;
     let lines: Vec<&str> = text.lines().collect();
     let mut out = String::new();
+    let mut next = offset - 1;
     for (i, l) in lines.iter().enumerate().skip(offset - 1).take(limit) {
-        out.push_str(&format!("{:>5}\t{}\n", i + 1, l.trim_end_matches('\r')));
+        let l = format!("{:>5}\t{}\n", i + 1, l.trim_end_matches('\r'));
+        // s'arrêter à une ligne entière : la suite annoncée est alors la bonne
+        if !out.is_empty() && out.len() + l.len() > MAX_OUTPUT - 200 {
+            break;
+        }
+        out.push_str(&l);
+        next = i + 1;
     }
-    if offset - 1 + limit < lines.len() {
+    if next < lines.len() {
         out.push_str(&format!(
             "… (fichier de {} lignes ; suite avec offset={} — ne lis que les parties utiles)\n",
             lines.len(),
-            offset + limit
+            next + 1
         ));
     }
     Ok(out)
@@ -636,6 +696,9 @@ fn read_file(args: &Value, cwd: &Path) -> Result<String, String> {
 fn write_file(args: &Value, cwd: &Path) -> Result<String, String> {
     let path = resolve(cwd, req(args, "path")?);
     let content = req(args, "content")?;
+    if crate::docs::is_doc(&path) {
+        return Err("write_file n'écrit que du texte : ce format demande un programme (par exemple un script Python).".into());
+    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Création du dossier impossible : {e}"))?;
     }
@@ -749,6 +812,8 @@ fn search(args: &Value, cwd: &Path, stop: &AtomicBool) -> Result<String, String>
     };
     let base = if root.is_file() { root.parent().unwrap_or(cwd).to_path_buf() } else { root.clone() };
     let mut out = Vec::new();
+    let shield = Shield::new(cwd);
+    let mut hidden = 0;
     'walk: for entry in ignore::WalkBuilder::new(&root).build().flatten() {
         if stop.load(Ordering::Relaxed) {
             break;
@@ -762,6 +827,10 @@ fn search(args: &Value, cwd: &Path, stop: &AtomicBool) -> Result<String, String>
             }
         }
         if entry.metadata().map(|m| m.len() > 2_000_000).unwrap_or(true) {
+            continue;
+        }
+        if shield.blocks_name(entry.path()) {
+            hidden += 1;
             continue;
         }
         let Ok(bytes) = fs::read(entry.path()) else { continue };
@@ -778,6 +847,9 @@ fn search(args: &Value, cwd: &Path, stop: &AtomicBool) -> Result<String, String>
                 }
             }
         }
+    }
+    if hidden > 0 {
+        out.push(format!("({hidden} fichier(s) protégé(s) ignoré(s))"));
     }
     if out.is_empty() {
         return Ok("Aucun résultat.".into());
@@ -907,6 +979,43 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "original");
         assert!(!dir.join("nouveau.txt").exists());
         assert!(undo_turn(turn).is_err(), "rien à annuler deux fois");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn documents_and_protected_files() {
+        secret::configure(true, "");
+        let dir = std::env::temp_dir().join(format!("braise_docs_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let stop = AtomicBool::new(false);
+        let run = |name: &str, args: Value| execute(name, &args, &dir, &stop, 4242);
+        // un PDF se lit, mais ne se modifie pas comme du texte
+        let pdf = crate::docs::tests::tiny_pdf("Bonjour du PDF");
+        fs::write(dir.join("a.pdf"), &pdf).unwrap();
+        assert!(run("read_file", json!({"path": "a.pdf"})).unwrap().contains("Bonjour du PDF"));
+        assert!(run("write_file", json!({"path": "a.pdf", "content": "x"})).is_err());
+        fs::write(dir.join("b.bin"), [1u8, 0, 2, 65]).unwrap();
+        assert!(run("edit_file", json!({"path": "b.bin", "old_string": "A", "new_string": "B"})).is_err());
+        assert_eq!(fs::read(dir.join("b.bin")).unwrap(), [1u8, 0, 2, 65], "fichier binaire intact");
+        fs::write(dir.join("u16.txt"), [0xFFu8, 0xFE, b'o', 0, b'k', 0]).unwrap();
+        assert!(run("read_file", json!({"path": "u16.txt"})).unwrap().contains("ok"));
+        // longues lignes : la suite annoncée ne saute rien
+        fs::write(dir.join("long.txt"), (0..30).map(|i| format!("L{i} {}\n", "x".repeat(990))).collect::<String>()).unwrap();
+        let first = run("read_file", json!({"path": "long.txt"})).unwrap();
+        let next: u64 = first.split("offset=").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+        assert!(first.contains(&format!("L{} ", next - 2)) && !first.contains(&format!("L{} ", next - 1)));
+        assert!(run("read_file", json!({"path": "long.txt", "offset": next})).unwrap().contains(&format!("L{} ", next - 1)));
+        // .env : création permise, puis ni lecture, ni réécriture, ni recherche
+        run("write_file", json!({"path": ".env", "content": "API_TOKEN=valeur-tres-secrete\n"})).unwrap();
+        fs::write(dir.join("app.js"), "const t = process.env.API_TOKEN\n").unwrap();
+        assert!(run("read_file", json!({"path": ".env"})).unwrap_err().contains("protégé"));
+        assert!(run("write_file", json!({"path": "./sub/../.env", "content": "x"})).is_err());
+        let found = run("search", json!({"pattern": "API_TOKEN"})).unwrap();
+        assert!(found.contains("app.js") && !found.contains("secrete"), "{found}");
+        assert!(risky("run_command", &json!({"command": "cat .env"}), &dir).unwrap().contains("protégé"));
+        let out = run("run_command", json!({"command": "cat .e*"})).unwrap();
+        assert!(!out.contains("valeur-tres-secrete"), "masqué dans la sortie : {out}");
         fs::remove_dir_all(&dir).ok();
     }
 

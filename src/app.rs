@@ -9,7 +9,7 @@ use crate::update::{self, Release};
 use crate::theme::{self, p as pal};
 use crate::catalog::{self, Catalog};
 use crate::trace;
-use crate::{diag, git, i18n, icon, llm, mcp, rag, store, tools, workspace};
+use crate::{diag, docs, git, i18n, icon, llm, mcp, rag, rewind, secret, skills, store, tools, workspace};
 use crate::i18n::tr;
 use serde::{Deserialize, Serialize};
 use eframe::egui::{
@@ -43,15 +43,15 @@ fn help() -> &'static str {
 const HELP_EN: &str = "Commands:\n  /clear    new conversation\n  /compact  summarize the conversation to free the model's memory\n  /init     (Coding tab) create BRAISE.md, the project summary read at every conversation\n  /help     this help\n\n\
 Shortcuts: Enter to send, Shift+Enter for a new line, Esc to stop.\n\
 During a permission request: Enter to allow, Esc to deny.\n\
-A BRAISE.md file at the root of the working folder is added to the model's instructions.";
+AGENTS.md (or CLAUDE.md) and BRAISE.md files in the working folder are added to the model's instructions.\nThe ↶ button on one of your messages goes back to that point.";
 
 const HELP_FR: &str = "Commandes :\n  /clear    nouvelle conversation\n  /compact  résumer la conversation pour libérer la mémoire du modèle\n  /init     (onglet Codage) créer BRAISE.md, le résumé du projet lu à chaque conversation\n  /help     cette aide\n\n\
 Raccourcis : Entrée pour envoyer, Maj+Entrée pour une nouvelle ligne, Échap pour arrêter.\n\
 Pendant une demande d'autorisation : Entrée pour autoriser, Échap pour refuser.\n\
-Un fichier BRAISE.md à la racine du dossier de travail est ajouté aux instructions du modèle.";
+Les fichiers AGENTS.md (ou CLAUDE.md) et BRAISE.md du dossier de travail sont ajoutés aux instructions du modèle.\nLe bouton ↶ sur un de tes messages permet de revenir à ce moment.";
 
 #[derive(Serialize, Deserialize)]
-enum Entry {
+pub enum Entry {
     User(String),
     Assistant { text: String, reasoning: String },
     Tool { id: String, name: String, args: Value, output: Option<String>, is_error: bool },
@@ -61,16 +61,18 @@ enum Entry {
     Changes { turn: u64, files: Vec<String>, undone: bool },
 }
 
-enum AttKind {
+pub enum AttKind {
     Text(String),
     /// URL data:image/...;base64,...
     Image(String),
 }
 
 /// Pièce jointe en attente d'envoi.
-struct Attachment {
-    name: String,
-    kind: AttKind,
+pub struct Attachment {
+    pub name: String,
+    pub kind: AttKind,
+    /// Pourcentage joint, quand le fichier est trop long pour la mémoire du modèle
+    pub part: Option<u8>,
 }
 
 const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "bmp"];
@@ -200,7 +202,28 @@ fn keep_awake(on: bool) {
     let _ = on;
 }
 
-fn attachment_from_path(path: &std::path::Path) -> Result<Attachment, String> {
+/// Coupe un texte trop long à une fin de ligne. Renvoie le pourcentage gardé s'il a été coupé.
+fn cut_text(text: String, max: usize, path: &std::path::Path) -> (String, Option<u8>) {
+    if text.len() <= max {
+        return (text, None);
+    }
+    let mut i = max;
+    while !text.is_char_boundary(i) {
+        i -= 1;
+    }
+    let i = text[..i].rfind('\n').filter(|k| *k > i / 2).unwrap_or(i);
+    let pct = (i * 100 / text.len()).clamp(1, 99) as u8;
+    let lines = text[..i].lines().count();
+    let note = format!(
+        "\n… [fichier coupé : seuls les premiers {pct} % sont ici (jusqu'à la ligne {lines}). Si la réponse peut être \
+         plus loin, dis-le à l'utilisateur, ou lis la suite avec read_file si tu as cet outil : {}]",
+        path.display()
+    );
+    (format!("{}{note}", &text[..i]), Some(pct))
+}
+
+/// Lit un fichier à joindre. `max` : nombre de caractères que la mémoire du modèle peut encore recevoir.
+fn attachment_from_path(path: &std::path::Path, max: usize) -> Result<Attachment, String> {
     let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     let size = std::fs::metadata(path).map(|m| m.len()).map_err(|e| format!("{name} : {e}"))?;
@@ -218,16 +241,22 @@ fn attachment_from_path(path: &std::path::Path) -> Result<Attachment, String> {
         };
         use base64::Engine as _;
         let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-        return Ok(Attachment { name, kind: AttKind::Image(format!("data:{mime};base64,{b64}")) });
+        return Ok(Attachment { name, kind: AttKind::Image(format!("data:{mime};base64,{b64}")), part: None });
     }
-    if size > 300_000 {
-        return Err(tr("{name} : fichier trop gros pour être joint (300 Ko max). Utilise l'onglet Codage pour le lire.").replace("{name}", &name));
+    if docs::is_doc(path) {
+        let text = docs::extract(path).map_err(|e| format!("{name} : {e}"))?;
+        let (text, part) = cut_text(text, max, path);
+        return Ok(Attachment { name, kind: AttKind::Text(text), part });
+    }
+    if size > 5_000_000 {
+        return Err(tr("{name} : fichier trop gros pour être joint (5 Mo max). Utilise l'onglet Codage pour le lire.").replace("{name}", &name));
     }
     let bytes = std::fs::read(path).map_err(|e| format!("{name} : {e}"))?;
     if bytes.contains(&0) {
-        return Err(tr("{name} : fichier binaire non pris en charge (texte ou image seulement)").replace("{name}", &name));
+        return Err(tr("{name} : format non pris en charge (texte, image, PDF, Word, Excel, PowerPoint ou OpenDocument)").replace("{name}", &name));
     }
-    Ok(Attachment { name, kind: AttKind::Text(String::from_utf8_lossy(&bytes).into_owned()) })
+    let (text, part) = cut_text(String::from_utf8_lossy(&bytes).into_owned(), max, path);
+    Ok(Attachment { name, kind: AttKind::Text(text), part })
 }
 
 /// Image du presse-papiers (capture d'écran) → pièce jointe PNG.
@@ -247,6 +276,7 @@ fn attachment_from_clipboard() -> Option<Attachment> {
     Some(Attachment {
         name: format!("capture-{}x{}.png", img.width, img.height),
         kind: AttKind::Image(format!("data:image/png;base64,{b64}")),
+        part: None,
     })
 }
 
@@ -275,6 +305,38 @@ struct ConvState {
     tps: Option<f64>,
     plan: Option<PlanState>,
     todos: Vec<TodoItem>,
+    marks: Vec<Mark>,
+}
+
+/// Repère pris à l'envoi d'un message, pour pouvoir y revenir.
+#[derive(Clone, Serialize, Deserialize)]
+struct Mark {
+    /// Place du message dans la conversation affichée
+    entry: usize,
+    /// Texte réellement envoyé, s'il diffère de ce qui est affiché (commandes)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sent: Option<String>,
+    /// Point de sauvegarde Git pris juste avant, et son dossier
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    git: Option<(String, String)>,
+    /// Plan tel qu'il était avant ce message
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plan: Option<PlanState>,
+}
+
+/// D'où remettre les fichiers dans leur état d'avant un message.
+enum FilesFrom {
+    Git(String),
+    /// Copies gardées en mémoire, un identifiant par réponse
+    Copies(Vec<u64>),
+}
+
+/// Retour à un message, en attente de confirmation.
+struct Rewind {
+    entry: usize,
+    files: Option<FilesFrom>,
+    restore: bool,
+    copy: bool,
 }
 
 /// Plan proposé par le modèle (mode Plan) et son avancement.
@@ -298,6 +360,8 @@ struct SavedConv {
     ctx_used: Option<u64>,
     #[serde(default)]
     plan: Option<PlanState>,
+    #[serde(default)]
+    marks: Vec<Mark>,
     history: Vec<ChatMessage>,
     entries: Vec<Entry>,
 }
@@ -320,6 +384,8 @@ struct Pending {
     name: String,
     args: Value,
     reply: Sender<Decision>,
+    /// Fichier protégé touché par la commande
+    secret: Option<String>,
 }
 
 /// Ce que le catalogue a demandé, en attente du moteur.
@@ -361,6 +427,14 @@ pub struct BraiseApp {
     renaming: Option<(String, String)>,
     confirm_delete: Option<String>,
     attachments: Vec<Attachment>,
+    /// Documents en cours de lecture : (nom, résultat)
+    att_jobs: Vec<(String, Receiver<Result<Attachment, String>>)>,
+    /// Envoyer le message dès que les documents sont lus
+    send_when_ready: bool,
+    /// Retour à un message en attente de confirmation
+    rewind: Option<Rewind>,
+    /// Commandes et skills disponibles, relus de temps en temps : (date, dossier, commandes, skills)
+    slash: Option<(std::time::Instant, PathBuf, Vec<(String, String)>, Vec<skills::Skill>)>,
     turn: u64,
     queued_voice: Option<String>,
     update_rx: Option<Receiver<Result<Option<Release>, String>>>,
@@ -477,6 +551,10 @@ impl BraiseApp {
             renaming: None,
             confirm_delete: None,
             attachments: Vec::new(),
+            att_jobs: Vec::new(),
+            send_when_ready: false,
+            rewind: None,
+            slash: None,
             turn: 0,
             queued_voice: None,
             update_rx: None,
@@ -511,6 +589,8 @@ impl BraiseApp {
         update::cleanup_old();
         rag::configure(&app.settings.rag_model, app.settings.rag_gpu);
         tools::set_trusted_mcp(app.settings.mcp_trusted.clone());
+        secret::configure(app.settings.protect_secrets, &app.settings.secret_patterns);
+        skills::set_disabled(app.settings.skills_disabled.clone());
         mcp::connect_all(app.cwd(), app.settings.mcp_enabled, Some(ctx.clone()));
         if app.settings.update_check {
             app.check_updates(false);
@@ -548,6 +628,17 @@ impl BraiseApp {
                     .replace("{url}", &app.settings.base_url),
             ));
             app.test_connection();
+        }
+        if let Ok(id) = std::env::var("PV_OPEN") {
+            app.catalog.open = false;
+            app.show_settings = std::env::var("PV_SETTINGS").is_ok();
+            app.open_conversation(&id);
+            if let Some(e) = std::env::var("PV_REWIND").ok().and_then(|v| v.parse().ok()) {
+                app.ask_rewind(e);
+            }
+            if let Ok(i) = std::env::var("PV_INPUT") {
+                app.input = i;
+            }
         }
         app
     }
@@ -613,12 +704,281 @@ impl BraiseApp {
     /// Ajoute des fichiers (glissés, choisis ou collés) aux pièces jointes.
     fn add_attachments(&mut self, paths: Vec<PathBuf>) {
         for p in paths {
-            match attachment_from_path(&p) {
+            let max = self.attachment_room();
+            if docs::is_doc(&p) {
+                // un gros PDF prend plusieurs secondes : lecture en arrière-plan
+                let (tx, rx) = std::sync::mpsc::channel();
+                let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                std::thread::spawn(move || {
+                    let _ = tx.send(attachment_from_path(&p, max));
+                });
+                self.att_jobs.push((name, rx));
+                continue;
+            }
+            match attachment_from_path(&p, max) {
                 Ok(a) => self.attachments.push(a),
                 Err(e) => self.entries.push(Entry::Error(e)),
             }
         }
         self.focus_input = true;
+    }
+
+    /// Caractères que les pièces jointes peuvent encore occuper : environ la moitié de la mémoire du modèle.
+    fn attachment_room(&self) -> usize {
+        let used: usize = self
+            .attachments
+            .iter()
+            .map(|a| if let AttKind::Text(t) = &a.kind { t.len() } else { 2_400 })
+            .sum();
+        (self.settings.ctx_size as usize * 3 / 2).saturating_sub(used).max(6_000)
+    }
+
+    /// Documents dont la lecture vient de finir.
+    fn poll_attachments(&mut self, ctx: &egui::Context) {
+        if self.att_jobs.is_empty() {
+            return;
+        }
+        let mut failed = false;
+        let room = self.attachment_room();
+        for (name, rx) in std::mem::take(&mut self.att_jobs) {
+            match rx.try_recv() {
+                Ok(Ok(mut a)) => {
+                    // plusieurs documents lus en même temps se partagent la place
+                    if let (AttKind::Text(t), None) = (&mut a.kind, a.part) {
+                        let (cut, part) = cut_text(std::mem::take(t), room, std::path::Path::new(&name));
+                        *t = cut;
+                        a.part = part;
+                    }
+                    self.attachments.push(a);
+                }
+                Ok(Err(e)) => {
+                    failed = true;
+                    self.entries.push(Entry::Error(e));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => self.att_jobs.push((name, rx)),
+                Err(_) => failed = true,
+            }
+        }
+        if failed {
+            self.send_when_ready = false; // l'utilisateur décide quoi faire sans ce document
+        }
+        if self.att_jobs.is_empty() && std::mem::take(&mut self.send_when_ready) {
+            self.send(ctx, false);
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(150));
+    }
+
+    // ----------------------------------------------------------------- retour à un message
+
+    /// Texte envoyé au modèle pour un message affiché (sans ses pièces jointes).
+    fn sent_text(&self, entry: usize) -> Option<String> {
+        let Some(Entry::User(shown)) = self.entries.get(entry) else { return None };
+        let mark = self.cur.marks.iter().find(|m| m.entry == entry);
+        Some(mark.and_then(|m| m.sent.clone()).unwrap_or_else(|| rewind::split_shown(shown).0.to_string()))
+    }
+
+    fn ask_rewind(&mut self, entry: usize) {
+        if self.running() {
+            return;
+        }
+        let after = &self.entries[entry..];
+        let acted = after.iter().any(|e| match e {
+            Entry::Changes { undone, .. } => !undone,
+            Entry::Tool { name, .. } => name == "run_command",
+            _ => false,
+        });
+        let cwd = self.cwd();
+        let git = self.cur.marks.iter().find(|m| m.entry == entry).and_then(|m| m.git.clone());
+        let files = match git.filter(|(sha, dir)| acted && PathBuf::from(dir) == cwd && git::exists(&cwd, sha)) {
+            Some((sha, _)) => Some(FilesFrom::Git(sha)),
+            None => {
+                let turns: Vec<u64> = after
+                    .iter()
+                    .filter_map(|e| match e {
+                        Entry::Changes { turn, undone: false, .. } if !tools::changed_files(*turn).is_empty() => Some(*turn),
+                        _ => None,
+                    })
+                    .collect();
+                (!turns.is_empty()).then_some(FilesFrom::Copies(turns))
+            }
+        };
+        self.rewind = Some(Rewind { entry, restore: files.is_some(), files, copy: false });
+    }
+
+    fn rewind_window(&mut self, ctx: &egui::Context) {
+        let Some(r) = &mut self.rewind else { return };
+        let Some(Entry::User(shown)) = self.entries.get(r.entry) else {
+            self.rewind = None;
+            return;
+        };
+        let mut open = true;
+        let mut go = None;
+        egui::Window::new(tr("Revenir à ce message"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(460.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                let short: String = shown.chars().take(220).collect();
+                let dots = if short.len() < shown.len() { "…" } else { "" };
+                egui::Frame::new().fill(pal().user_bg).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(egui::Label::new(format!("{short}{dots}")).wrap());
+                });
+                ui.add_space(4.0);
+                ui.checkbox(&mut r.copy, tr("Garder la conversation actuelle et continuer dans une copie"));
+                match &r.files {
+                    Some(FilesFrom::Git(_)) => {
+                        ui.checkbox(&mut r.restore, tr("Remettre aussi le dossier du projet comme il était avant ce message"))
+                            .on_hover_text(tr("Tout le dossier est concerné, y compris ce que tu as changé toi-même depuis. L'état actuel est d'abord sauvegardé : tu peux le retrouver dans 🗂 Projet → Modifications."));
+                    }
+                    Some(FilesFrom::Copies(_)) => {
+                        ui.checkbox(&mut r.restore, tr("Remettre aussi les fichiers modifiés par Braise depuis ce message"))
+                            .on_hover_text(tr("Les effets des commandes lancées ne sont pas annulés."));
+                    }
+                    None => {}
+                }
+                if !r.copy {
+                    ui.label(
+                        RichText::new(tr("La suite de la conversation sera effacée."))
+                            .color(pal().weak)
+                            .small(),
+                    );
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button(RichText::new(tr("✏ Modifier le message")).strong()).clicked() {
+                        go = Some(false);
+                    }
+                    if ui.button(tr("↻ Relancer tel quel")).clicked() {
+                        go = Some(true);
+                    }
+                    if ui.button(tr("Annuler")).clicked() {
+                        go = None;
+                        r.entry = usize::MAX; // ferme la fenêtre
+                    }
+                });
+            });
+        if !open || r.entry == usize::MAX || ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.rewind = None;
+        } else if let Some(resend) = go {
+            if let Some(r) = self.rewind.take() {
+                self.apply_rewind(ctx, r, resend);
+            }
+        }
+    }
+
+    fn apply_rewind(&mut self, ctx: &egui::Context, r: Rewind, resend: bool) {
+        if self.running() {
+            return;
+        }
+        let Some(sent) = self.sent_text(r.entry) else { return };
+        let Some(Entry::User(shown)) = self.entries.get(r.entry) else { return };
+        let shown = shown.clone();
+        // 1. Les fichiers d'abord : en cas d'échec, la conversation reste telle quelle
+        let mut note = String::new();
+        if let (true, Some(from)) = (r.restore, &r.files) {
+            let res = match from {
+                FilesFrom::Git(sha) => git::restore(&self.cwd(), sha),
+                FilesFrom::Copies(turns) => {
+                    turns.iter().rev().try_fold(0, |n, t| tools::undo_turn(*t).map(|f| n + f.len()))
+                }
+            };
+            self.ws.refresh();
+            match res {
+                Ok(n) => note = tr(" {n} fichier(s) remis comme avant.").replace("{n}", &n.to_string()),
+                Err(e) => {
+                    self.entries.push(Entry::Error(tr("Fichiers non restaurés : {e}").replace("{e}", &e)));
+                    return;
+                }
+            }
+        }
+        // 2. La copie devient une nouvelle conversation, l'originale reste dans la liste
+        if r.copy {
+            self.save_current();
+            self.cur.id = None;
+            if r.entry > self.entries.iter().position(|e| matches!(e, Entry::User(_))).unwrap_or(0) {
+                self.cur.title = tr("{title} (copie)").replace("{title}", &self.cur.title);
+            } else {
+                self.cur.title.clear();
+            }
+        }
+        // 3. Historique du modèle coupé juste avant le message
+        let later = (r.entry + 1..self.entries.len()).filter(|i| self.sent_text(*i).as_deref() == Some(&sent)).count();
+        let (typed, names) = rewind::split_shown(&shown);
+        let cwd = self.cwd();
+        match rewind::locate(&self.history, &sent, later) {
+            Some(i) => {
+                self.attachments = rewind::attachments(&self.history[i], &names)
+                    .into_iter()
+                    // un fichier mentionné par @ sera relu dans son état actuel
+                    .filter(|a| !(typed.contains(&format!("@{}", a.name)) && cwd.join(&a.name).is_file()))
+                    .collect();
+                self.history.truncate(i);
+            }
+            None => {
+                self.history = rewind::rebuild(&self.entries[..r.entry]);
+                self.attachments.clear();
+                if !names.is_empty() {
+                    note.push_str(tr(" Les pièces jointes sont à remettre : la mémoire du modèle ne les a plus."));
+                }
+            }
+        }
+        self.cur.plan = self.cur.marks.iter().find(|m| m.entry == r.entry).and_then(|m| m.plan.clone());
+        self.entries.truncate(r.entry);
+        self.cur.marks.retain(|m| m.entry < r.entry);
+        self.cur.todos.clear();
+        self.cur.ctx_used = None;
+        self.trace.clear();
+        self.queue.clear();
+        self.entries.push(Entry::Info(format!("{}{note}", tr("Retour à ce message."))));
+        self.save_current();
+        // « /init : création… » est un libellé, pas ce qui a été tapé
+        self.input = if typed.starts_with("/init ") { "/init".into() } else { typed.to_string() };
+        self.focus_input = true;
+        if resend {
+            self.send(ctx, false);
+        }
+    }
+
+    // ----------------------------------------------------------------- commandes et skills
+
+    /// Commandes personnalisées et skills (relus toutes les 3 secondes).
+    fn slash_list(&mut self) -> (&[(String, String)], &[skills::Skill]) {
+        let cwd = self.cwd();
+        let stale = self.slash.as_ref().is_none_or(|(t, d, _, _)| t.elapsed().as_secs() >= 3 || *d != cwd);
+        if stale {
+            self.slash = Some((std::time::Instant::now(), cwd.clone(), custom_commands(&cwd), skills::all(Some(&cwd))));
+        }
+        let (_, _, c, s) = self.slash.as_ref().unwrap();
+        (c, s)
+    }
+
+    /// Suggestions pour « /… » : (nom, description).
+    fn slash_suggestions(&mut self) -> Vec<(String, String)> {
+        let Some(q) = self.input.strip_prefix('/').filter(|q| !q.contains(char::is_whitespace)) else { return Vec::new() };
+        let q = q.to_lowercase();
+        let chat = self.tab == Tab::Chat;
+        let off = self.settings.skills_disabled.clone();
+        let mut v: Vec<(String, String)> = vec![
+            ("clear".into(), tr("Nouvelle conversation").into()),
+            ("compact".into(), tr("Résumer la conversation").into()),
+            ("help".into(), tr("Aide").into()),
+        ];
+        if !chat {
+            v.push(("init".into(), tr("Créer BRAISE.md, le résumé du projet").into()));
+        }
+        let (cmds, list) = self.slash_list();
+        v.extend(cmds.iter().cloned());
+        v.extend(
+            list.iter()
+                .filter(|s| !(chat && s.project) && !off.contains(&s.name))
+                .map(|s| (s.name.clone(), s.description.chars().take(300).collect())),
+        );
+        v.retain(|(n, _)| n.to_lowercase().starts_with(&q));
+        v.truncate(12);
+        v
     }
 
     fn undo(&mut self, turn: u64) {
@@ -821,13 +1181,21 @@ impl BraiseApp {
             .collect();
         for p in paths {
             let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            if self.attachments.iter().any(|a| a.name == name) {
+            // nom relatif, plus parlant pour le modèle
+            let rel = p.strip_prefix(&cwd).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+            if self.attachments.iter().any(|a| a.name == name || a.name == rel) {
                 continue;
             }
-            match attachment_from_path(&p) {
+            if docs::is_doc(&p) {
+                // dans l'onglet Codage, le modèle l'ouvre lui-même avec read_file
+                if self.tab == Tab::Chat {
+                    self.add_attachments(vec![p]);
+                }
+                continue;
+            }
+            match attachment_from_path(&p, self.attachment_room()) {
                 Ok(mut a) => {
-                    // nom relatif, plus parlant pour le modèle
-                    a.name = p.strip_prefix(&cwd).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+                    a.name = rel;
                     self.attachments.push(a);
                 }
                 Err(e) => self.entries.push(Entry::Error(e)),
@@ -976,19 +1344,24 @@ impl BraiseApp {
     }
 
     /// Point de sauvegarde Git avant une tâche de codage (si le dossier est un dépôt Git).
-    fn checkpoint(&mut self, label: &str) {
+    fn checkpoint(&mut self, label: &str) -> Option<String> {
         if !self.settings.git_checkpoints {
-            return;
+            return None;
         }
         let cwd = self.cwd();
         if !git::is_repo(&cwd) {
-            return;
+            return None;
         }
         let label: String = label.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(70).collect();
-        if let Err(e) = git::checkpoint(&cwd, &format!("avant « {label} »")) {
-            self.entries.push(Entry::Info(tr("Point de sauvegarde Git impossible : {e}").replace("{e}", &e.to_string())));
-        }
+        let res = git::checkpoint(&cwd, &format!("avant « {label} »"));
         self.ws.refresh();
+        match res {
+            Ok(sha) => Some(sha),
+            Err(e) => {
+                self.entries.push(Entry::Info(tr("Point de sauvegarde Git impossible : {e}").replace("{e}", &e.to_string())));
+                None
+            }
+        }
     }
 
     fn model_label(&self) -> String {
@@ -1040,6 +1413,7 @@ impl BraiseApp {
             working_dir: if self.tab == Tab::Code { self.settings.working_dir.clone() } else { String::new() },
             ctx_used: self.cur.ctx_used,
             plan: self.cur.plan.clone(),
+            marks: self.cur.marks.clone(),
             history: self.history.clone(),
             entries: std::mem::take(&mut self.entries),
         };
@@ -1079,6 +1453,7 @@ impl BraiseApp {
             tps: None,
             plan: saved.plan,
             todos: Vec::new(),
+            marks: saved.marks,
         };
         self.focus_input = true;
     }
@@ -1269,7 +1644,11 @@ impl BraiseApp {
             self.attach_mentions();
         }
         let mut text = self.input.trim().to_string();
-        if (text.is_empty() && self.attachments.is_empty()) || self.running() {
+        if (text.is_empty() && self.attachments.is_empty() && self.att_jobs.is_empty()) || self.running() {
+            return;
+        }
+        if !self.att_jobs.is_empty() && !voice && !text.starts_with('/') {
+            self.send_when_ready = true; // un document est encore en lecture
             return;
         }
         let has_images = self.attachments.iter().any(|a| matches!(a.kind, AttKind::Image(_)));
@@ -1288,11 +1667,19 @@ impl BraiseApp {
             "/clear" => return self.new_conversation(),
             "/help" => {
                 let mut help = help().to_string();
+                let found = skills::active((self.tab == Tab::Code).then(|| self.cwd()).as_deref());
                 let cmds = custom_commands(&self.cwd());
                 if !cmds.is_empty() {
                     help.push_str(tr("\n\nTes commandes personnalisées :"));
                     for (name, first) in cmds {
                         help.push_str(&format!("\n  /{name}   {first}"));
+                    }
+                }
+                if !found.is_empty() {
+                    help.push_str(tr("\n\nTes skills :"));
+                    for s in found {
+                        let d: String = s.description.chars().take(90).collect();
+                        help.push_str(&format!("\n  /{}   {d}", s.name));
                     }
                 }
                 return self.entries.push(Entry::Info(help));
@@ -1309,7 +1696,12 @@ impl BraiseApp {
             t if t.starts_with('/') => {
                 // Commandes personnalisées : .braise/commandes/<nom>.md (projet) ou %APPDATA%\Braise\commandes
                 let (name, args) = t[1..].split_once(char::is_whitespace).unwrap_or((&t[1..], ""));
-                match custom_command(&self.cwd(), name) {
+                let skill_dir = (self.tab == Tab::Code).then(|| self.cwd());
+                let body = custom_command(&self.cwd(), name).or_else(|| {
+                    let s = skills::active(skill_dir.as_deref()).into_iter().find(|s| s.name.eq_ignore_ascii_case(name))?;
+                    skills::read(&s, skill_dir.is_some()).ok()
+                });
+                match body {
                     Some(body) => {
                         display = Some(text.clone());
                         text = if body.contains("$ARGUMENTS") {
@@ -1367,16 +1759,17 @@ impl BraiseApp {
         let mut for_model = if voice { format!("{}{text}", agent::VOICE_HINT) } else { text.clone() };
         // Pièces jointes : textes intégrés au message, images envoyées au modèle (vision)
         let mut images = Vec::new();
+        let sent = display.is_some().then(|| text.clone());
         let mut shown = display.unwrap_or_else(|| text.clone());
         for a in std::mem::take(&mut self.attachments) {
             match a.kind {
                 AttKind::Text(content) => {
-                    for_model.push_str(&format!("\n\n<fichier nom=\"{}\">\n{content}\n</fichier>", a.name));
-                    shown.push_str(&format!("\n📎 {}", a.name));
+                    for_model.push_str(&rewind::file_block(&a.name, &content));
+                    shown.push_str(&format!("\n{}{}", rewind::ATT_TEXT, a.name));
                 }
                 AttKind::Image(url) => {
                     images.push(url);
-                    shown.push_str(&format!("\n🖼 {}", a.name));
+                    shown.push_str(&format!("\n{}{}", rewind::ATT_IMAGE, a.name));
                 }
             }
         }
@@ -1385,13 +1778,19 @@ impl BraiseApp {
         } else {
             ChatMessage::UserMedia { text: for_model, images }
         });
+        let mark = self.entries.len();
         self.entries.push(Entry::User(shown));
+        self.cur.marks.push(Mark { entry: mark, sent, git: None, plan: self.cur.plan.clone() });
         self.save_current();
         self.stop.store(false, Ordering::Relaxed);
         self.trace.clear();
         self.turn = store::now() * 1000 + (self.turn % 1000) + 1; // identifiant unique du tour
         if coding {
-            self.checkpoint(&text);
+            let sha = self.checkpoint(&text);
+            let dir = cwd.display().to_string();
+            if let Some(m) = self.cur.marks.last_mut() {
+                m.git = sha.map(|s| (s, dir));
+            }
         }
         self.task_started = Some(std::time::Instant::now());
         let rag = coding && self.settings.rag_enabled && rag::installed(&self.settings.rag_model);
@@ -1555,6 +1954,7 @@ impl BraiseApp {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        self.poll_attachments(ctx);
         if let Some(p) = self.engine.take_downloaded() {
             let is_vision = p
                 .file_name()
@@ -1675,7 +2075,9 @@ impl BraiseApp {
                         }
                     }
                     AgentEvent::Permission { name, args, reply } => {
-                        self.pending = Some(Pending { name, args, reply })
+                        let dir = PathBuf::from(self.settings.working_dir.trim());
+                        let secret = (name == "run_command").then(|| tools::touches_secret(&args, &dir)).flatten();
+                        self.pending = Some(Pending { name, args, reply, secret })
                     }
                     AgentEvent::Error(e) => {
                         if self.voice_turn {
@@ -2400,6 +2802,15 @@ impl BraiseApp {
                     ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                         permission_preview(ui, &p.name, &p.args);
                     });
+                    if let Some(f) = &p.secret {
+                        ui.label(
+                            RichText::new(
+                                tr("⚠ Cette commande touche un fichier protégé ({file}) : le modèle pourrait en voir le contenu.")
+                                    .replace("{file}", f),
+                            )
+                            .color(pal().err),
+                        );
+                    }
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         if ui.button(RichText::new(tr("Autoriser  (Entrée)")).strong()).clicked() {
@@ -2486,9 +2897,13 @@ impl BraiseApp {
         }
 
         // Pièces jointes en attente
-        if !self.attachments.is_empty() {
+        if !self.attachments.is_empty() || !self.att_jobs.is_empty() {
             let mut remove = None;
             ui.horizontal_wrapped(|ui| {
+                for (name, _) in &self.att_jobs {
+                    ui.spinner();
+                    ui.label(RichText::new(tr("Lecture de {name}…").replace("{name}", name)).color(pal().weak).small());
+                }
                 for (i, a) in self.attachments.iter().enumerate() {
                     let icon = if matches!(a.kind, AttKind::Image(_)) { "🖼" } else { "📎" };
                     egui::Frame::new()
@@ -2498,6 +2913,11 @@ impl BraiseApp {
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(format!("{icon} {}", a.name)).small());
+                                if let Some(pct) = a.part {
+                                    ui.label(RichText::new(format!("{pct} %")).color(pal().run).small()).on_hover_text(
+                                        tr("Trop long pour la mémoire du modèle : seul le début est joint. Un contexte plus grand (Moteur & réglages → 3. Lancement) en laisse passer plus."),
+                                    );
+                                }
                                 if ui.small_button("×").on_hover_text(tr("Retirer")).clicked() {
                                     remove = Some(i);
                                 }
@@ -2541,6 +2961,31 @@ impl BraiseApp {
                 st.store(ui.ctx(), self.input_id);
             }
             self.focus_input = true;
+        }
+
+        // Commandes et skills : « / » les propose
+        let sugg = self.slash_suggestions();
+        if !sugg.is_empty() {
+            let mut pick = None;
+            if has_focus && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab)) {
+                pick = Some(sugg[0].0.clone());
+            }
+            ui.horizontal_wrapped(|ui| {
+                for (name, what) in &sugg {
+                    if ui.small_button(format!("/{name}")).on_hover_text(what).clicked() {
+                        pick = Some(name.clone());
+                    }
+                }
+            });
+            if let Some(n) = pick {
+                self.input = format!("/{n} ");
+                if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), self.input_id) {
+                    let end = egui::text::CCursor::new(self.input.chars().count());
+                    st.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+                    st.store(ui.ctx(), self.input_id);
+                }
+                self.focus_input = true;
+            }
         }
 
         let mut send = enter;
@@ -2623,7 +3068,7 @@ impl BraiseApp {
             };
             // Actions
             if pill(ui, "📎", tr("Joindre"), None, false, !running)
-                .on_hover_text(tr("Joindre des fichiers texte ou des images.\nTu peux aussi les glisser dans la fenêtre, ou coller une capture avec Ctrl+V."))
+                .on_hover_text(tr("Joindre du texte, des images, des PDF, des documents Word, Excel ou PowerPoint.\nTu peux aussi les glisser dans la fenêtre, ou coller une capture avec Ctrl+V."))
                 .clicked()
             {
                 picked = rfd::FileDialog::new().pick_files();
@@ -2759,14 +3204,29 @@ impl BraiseApp {
                     ui.set_max_width(max_w);
                     let n = self.entries.len();
                     let mut act = None;
+                    // « Relancer » sous la dernière réponse : revient au dernier message
+                    let last_user = self.entries.iter().rposition(|e| matches!(e, Entry::User(_)));
+                    let last_reply = self
+                        .entries
+                        .iter()
+                        .rposition(|e| matches!(e, Entry::Assistant { text, .. } if !text.trim().is_empty()))
+                        .filter(|r| last_user.is_some_and(|u| u < *r));
                     for (i, e) in self.entries.iter().enumerate() {
-                        if let Some(a) = render_entry(ui, e, running && i + 1 == n, running) {
+                        let back = if running {
+                            None
+                        } else if matches!(e, Entry::User(_)) {
+                            Some(i)
+                        } else {
+                            last_user.filter(|_| last_reply == Some(i))
+                        };
+                        if let Some(a) = render_entry(ui, e, running && i + 1 == n, running, back) {
                             act = Some(a);
                         }
                         ui.add_space(6.0);
                     }
                     match act {
                         Some(EntryAction::Undo(t)) => self.undo(t),
+                        Some(EntryAction::Rewind(i)) => self.ask_rewind(i),
                         Some(EntryAction::Speak(text)) if text.is_empty() => voice::stop_reading(),
                         Some(EntryAction::Speak(text)) => {
                             if let Err(e) = voice::speak_once(text, &self.settings.tts_voice, self.settings.tts_speed) {
@@ -2825,6 +3285,10 @@ impl BraiseApp {
                     self.rag_section(ui, ctx);
                     ui.separator();
                     self.instructions_section(ui);
+                    ui.separator();
+                    self.skills_section(ui);
+                    ui.separator();
+                    self.secrets_section(ui);
                     ui.separator();
                     self.memory_section(ui);
                     ui.separator();
@@ -2902,6 +3366,8 @@ impl BraiseApp {
                 mcp::connect_all(self.cwd(), self.settings.mcp_enabled, Some(ctx.clone()));
             }
             tools::set_trusted_mcp(self.settings.mcp_trusted.clone());
+            secret::configure(self.settings.protect_secrets, &self.settings.secret_patterns);
+            skills::set_disabled(self.settings.skills_disabled.clone());
             let s = &self.settings;
             if let Some(rt) = &self.voice {
                 rt.set_modes(s.voice_ptt, s.voice_barge_in);
@@ -3256,6 +3722,67 @@ impl BraiseApp {
                 )
                 .color(pal().weak)
                 .small(),
+            );
+        }
+    }
+
+    fn skills_section(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new(tr("Skills et AGENTS.md")).strong().color(pal().accent));
+        ui.label(
+            RichText::new(tr("Un skill est un savoir-faire réutilisable : un dossier avec un fichier SKILL.md. Braise lit ceux du projet (.braise, .agents ou .claude/skills) et ceux de ton PC. Le modèle les utilise quand il en a besoin ; tu peux aussi taper /nom."))
+                .color(pal().weak),
+        );
+        let cwd = self.cwd();
+        let rules = skills::rule_files(&cwd);
+        if !rules.is_empty() {
+            let names: Vec<String> = rules.iter().map(|p| p.display().to_string()).collect();
+            ui.label(RichText::new(tr("Consignes du projet lues : {files}").replace("{files}", &names.join(", "))).small());
+        }
+        let list = self.slash_list().1.to_vec();
+        if list.is_empty() {
+            ui.label(RichText::new(tr("Aucun skill trouvé.")).color(pal().weak).italics());
+        }
+        for s in &list {
+            let mut on = !self.settings.skills_disabled.contains(&s.name);
+            ui.horizontal(|ui| {
+                let d: String = s.description.chars().take(70).collect();
+                if ui.checkbox(&mut on, &s.name).on_hover_text(format!("{}\n\n{}", s.description, s.dir.display())).changed() {
+                    self.settings.skills_disabled.retain(|n| *n != s.name);
+                    if !on {
+                        self.settings.skills_disabled.push(s.name.clone());
+                    }
+                }
+                let place = if s.project { tr("projet") } else { tr("tous les projets") };
+                ui.label(RichText::new(format!("{place} · {d}")).color(pal().weak).small());
+            });
+        }
+        if ui.small_button(tr("Ouvrir le dossier des skills")).clicked() {
+            if let Some(d) = skills::global_dir() {
+                let _ = std::fs::create_dir_all(&d);
+                workspace::open_external(&d);
+            }
+        }
+    }
+
+    fn secrets_section(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new(tr("Fichiers protégés")).strong().color(pal().accent));
+        ui.checkbox(
+            &mut self.settings.protect_secrets,
+            tr("Ne pas montrer au modèle les mots de passe et les clés (.env, *.pem, .ssh…)"),
+        )
+        .on_hover_text(tr("Ces fichiers ne sont ni lus, ni cherchés, ni indexés. En mode Autonome, les commandes qui les nomment sont refusées ; sinon, tu es prévenu avant d'autoriser. Les secrets des .env du projet sont masqués dans la sortie des commandes. Une commande que tu autorises peut quand même y accéder."));
+        if self.settings.protect_secrets {
+            ui.label(
+                RichText::new(tr("Autres fichiers à protéger, un motif par ligne (« ! » devant pour autoriser). Pour un seul projet : fichier .braiseignore."))
+                    .color(pal().weak)
+                    .small(),
+            );
+            ui.add(
+                TextEdit::multiline(&mut self.settings.secret_patterns)
+                    .id_salt("secret_patterns")
+                    .hint_text("clients/*.csv\n!.env.test")
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY),
             );
         }
     }
@@ -3914,6 +4441,7 @@ impl eframe::App for BraiseApp {
         let running = self.running();
         trace::window(&ctx, &mut self.show_trace, &self.trace, running);
         self.confirm_delete_window(&ctx);
+        self.rewind_window(&ctx);
         if hovering {
             // indication visuelle pendant qu'on glisse des fichiers
             let rect = ctx.content_rect();
@@ -3949,12 +4477,15 @@ impl eframe::App for BraiseApp {
 enum EntryAction {
     /// Annuler les modifications de ce tour
     Undo(u64),
+    /// Revenir à ce message
+    Rewind(usize),
     /// Lire ce texte à voix haute
     Speak(String),
 }
 
 /// Affiche un élément de la conversation.
-fn render_entry(ui: &mut egui::Ui, e: &Entry, live: bool, running: bool) -> Option<EntryAction> {
+/// `back` : message auquel revenir depuis cet élément.
+fn render_entry(ui: &mut egui::Ui, e: &Entry, live: bool, running: bool, back: Option<usize>) -> Option<EntryAction> {
     let mut undo = None;
     match e {
         Entry::Changes { turn, files, undone } => {
@@ -3994,7 +4525,20 @@ fn render_entry(ui: &mut egui::Ui, e: &Entry, live: bool, running: bool) -> Opti
                     ui.set_width(ui.available_width());
                     ui.horizontal_top(|ui| {
                         ui.label(RichText::new(">").color(pal().accent).strong().monospace());
-                        ui.add(egui::Label::new(t.as_str()).wrap());
+                        let w = ui.available_width() - 34.0;
+                        ui.vertical(|ui| {
+                            ui.set_width(w);
+                            ui.add(egui::Label::new(t.as_str()).wrap());
+                        });
+                        if let Some(i) = back {
+                            if ui
+                                .add(egui::Button::new(RichText::new("↶").color(pal().weak)).frame(false))
+                                .on_hover_text(tr("Revenir à ce message : le modifier, le relancer ou partir sur une copie"))
+                                .clicked()
+                            {
+                                undo = Some(EntryAction::Rewind(i));
+                            }
+                        }
                     });
                 });
         }
@@ -4018,15 +4562,19 @@ fn render_entry(ui: &mut egui::Ui, e: &Entry, live: bool, running: bool) -> Opti
                     ui.vertical(|ui| {
                         markdown(ui, body.trim());
                         if !live {
-                            let speaking = voice::is_speaking();
-                            let (icon, tip) = if speaking { ("⏹", tr("Arrêter la lecture")) } else { ("🔊", tr("Lire à voix haute")) };
-                            if ui
-                                .add(egui::Button::new(RichText::new(icon).small().color(pal().weak)).frame(false))
-                                .on_hover_text(tip)
-                                .clicked()
-                            {
-                                undo = Some(EntryAction::Speak(if speaking { String::new() } else { body.trim().to_string() }));
-                            }
+                            ui.horizontal(|ui| {
+                                let speaking = voice::is_speaking();
+                                let (icon, tip) = if speaking { ("⏹", tr("Arrêter la lecture")) } else { ("🔊", tr("Lire à voix haute")) };
+                                let small = |t: &str| egui::Button::new(RichText::new(t).small().color(pal().weak)).frame(false);
+                                if ui.add(small(icon)).on_hover_text(tip).clicked() {
+                                    undo = Some(EntryAction::Speak(if speaking { String::new() } else { body.trim().to_string() }));
+                                }
+                                if let Some(i) = back {
+                                    if ui.add(small("↻")).on_hover_text(tr("Refaire cette réponse")).clicked() {
+                                        undo = Some(EntryAction::Rewind(i));
+                                    }
+                                }
+                            });
                         }
                     });
                 });
@@ -4236,6 +4784,7 @@ mod tests {
             working_dir: "C:\\proj".into(),
             ctx_used: Some(1234),
             plan: None,
+            marks: Vec::new(),
             history: vec![
                 ChatMessage::System("sys".into()),
                 ChatMessage::User("salut".into()),

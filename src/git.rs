@@ -136,6 +136,11 @@ pub fn checkpoints(dir: &Path) -> Vec<Checkpoint> {
         .collect()
 }
 
+/// Ce point de sauvegarde est-il encore là ?
+pub fn exists(dir: &Path, sha: &str) -> bool {
+    available() && git(dir, &["cat-file", "-e", &format!("{sha}^{{commit}}")]).is_ok()
+}
+
 /// Remet le dossier exactement dans l'état d'un point de sauvegarde (fichiers créés depuis supprimés).
 /// Un point de sauvegarde « avant restauration » est pris d'abord. Renvoie le nombre de fichiers touchés.
 pub fn restore(dir: &Path, sha: &str) -> Result<usize, String> {
@@ -223,7 +228,16 @@ pub fn diff_for_message(dir: &Path) -> String {
     if has_head(dir) {
         s.push_str(&git(dir, &["diff", "HEAD", "--stat"]).unwrap_or_default());
         s.push('\n');
-        s.push_str(&git(dir, &["diff", "HEAD"]).unwrap_or_default());
+        // le contenu des fichiers protégés n'est pas montré au modèle
+        let shield = crate::secret::Shield::new(dir);
+        let hidden: Vec<String> = status(dir)
+            .iter()
+            .filter(|f| shield.blocks_name(&dir.join(&f.path)))
+            .map(|f| format!(":(top,exclude,literal){}", f.path))
+            .collect();
+        let mut args = vec!["diff", "HEAD", "--", ":/"];
+        args.extend(hidden.iter().map(String::as_str));
+        s.push_str(&git(dir, &args).unwrap_or_default());
     }
     for f in status(dir).iter().filter(|f| f.untracked) {
         s.push_str(&format!("\nNouveau fichier : {}", f.path));
